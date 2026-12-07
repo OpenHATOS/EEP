@@ -1,0 +1,6 @@
+[net]
+git-fetch-with-cli = true
+
+[build]
+# Keep incremental builds fast locally
+incremental = true

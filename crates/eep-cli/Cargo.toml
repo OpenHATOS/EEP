@@ -1,0 +1,21 @@
+[package]
+name = "eep-cli"
+description = "Command-line interface for controlling the local OpenHATOS EEP service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+eep-client.workspace = true
+eep-core.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

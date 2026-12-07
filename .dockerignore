@@ -1,0 +1,5 @@
+target/
+web/
+.git/
+deploy/helm/
+*.md
