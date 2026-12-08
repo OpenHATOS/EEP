@@ -1,8 +1,10 @@
 //! Periodic Linux persistence foothold auditor (`systemd`, autostart, `cron`, `anacron`, `at`, `ld.so.preload`, `SSH`, shell profiles).
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,6 +16,8 @@ use uuid::Uuid;
 
 use crate::store::Store;
 
+/// Maximum per-artifact byte budget for hashing persistence files (`256 KiB`).
+const MAX_PERSISTENCE_HASH_BYTES: u64 = 256 * 1024;
 /// Maximum bytes buffered in memory for generating human-readable summaries (`16 KiB`).
 const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 /// Fixed streaming buffer size used when hashing complete persistence artifacts (`8 KiB`).
@@ -430,16 +434,56 @@ fn matches_vector_filename(path: &Path, vector: PersistenceVector) -> bool {
     }
 }
 
+fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    opts.custom_flags(0o400_000 | 0o4_000);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    opts.custom_flags(0o100_000 | 0o4_000);
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(0x0100 | 0x0004);
+    opts.open(path)
+}
+
+fn oversized_entry(
+    path: &Path,
+    vector: PersistenceVector,
+    now: Timestamp,
+    len: u64,
+) -> PersistenceEntry {
+    PersistenceEntry {
+        vector,
+        path: path.to_string_lossy().into_owned(),
+        sha256: format!("oversized:{len}"),
+        summary: format!(
+            "oversized persistence artifact ({len} bytes, exceeds {MAX_PERSISTENCE_HASH_BYTES}-byte limit)"
+        ),
+        detected_at: now,
+    }
+}
+
 fn inspect_file(
     path: &Path,
     vector: PersistenceVector,
     now: Timestamp,
 ) -> io::Result<Option<PersistenceEntry>> {
-    let mut file = match File::open(path) {
+    let mut file = match open_regular_nofollow(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "persistence artifact is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_PERSISTENCE_HASH_BYTES {
+        return Ok(Some(oversized_entry(path, vector, now, meta.len())));
+    }
+
     let mut hasher = Sha256::new();
     let mut preview = Vec::new();
     let mut total_bytes: u64 = 0;
@@ -450,9 +494,15 @@ fn inspect_file(
         if read == 0 {
             break;
         }
+        total_bytes = total_bytes.saturating_add(read as u64);
+        if total_bytes > MAX_PERSISTENCE_HASH_BYTES {
+            let reported_len = file
+                .metadata()
+                .map_or(total_bytes, |m| m.len().max(total_bytes));
+            return Ok(Some(oversized_entry(path, vector, now, reported_len)));
+        }
         let slice = &chunk[..read];
         hasher.update(slice);
-        total_bytes = total_bytes.saturating_add(read as u64);
         if preview.len() < MAX_SUMMARY_BYTES {
             let remaining = MAX_SUMMARY_BYTES - preview.len();
             preview.extend_from_slice(&slice[..read.min(remaining)]);
@@ -533,11 +583,15 @@ mod tests {
         let roots = PersistenceRoots::for_root(root);
         let store = Store::open_in_memory().expect("in-memory store");
 
-        // First pass initializes baseline silently.
+        // First pass initializes baseline silently and flags oversized .bashrc explicitly.
         assert_eq!(audit_once(&store, &roots), 0);
-        assert_eq!(
-            store.list_persistence_baseline().expect("baseline").len(),
-            4
+        let initial_baseline = store.list_persistence_baseline().expect("baseline");
+        assert_eq!(initial_baseline.len(), 4);
+        assert!(
+            initial_baseline
+                .iter()
+                .any(|entry| entry.path.ends_with(".bashrc")
+                    && entry.sha256.starts_with("oversized:"))
         );
 
         // Exercise vendor systemd unit, .d drop-in, anacron edit, at job, ld.so.preload, and >256KiB tail edit.
