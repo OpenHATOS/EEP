@@ -46,16 +46,30 @@ pub fn scan_file_with_yara(
     threats: &ThreatIndex,
     yara: &YaraRuleSet,
 ) -> std::io::Result<ScanReport> {
-    let mut file = File::open(path)?;
-    let metadata = file.metadata()?;
-    let file_size = metadata.len();
+    let file = File::open(path)?;
+    let file_size = file.metadata()?.len();
+    scan_reader_with_yara(file, file_size, path, threats, yara)
+}
 
+/// Scans an already-opened reader (`file_size` bytes) against `threats`, `yara` rules,
+/// built-in signatures/heuristics, and bounded nested archives without reopening `path`.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading from `reader` fails.
+pub fn scan_reader_with_yara<R: Read>(
+    mut reader: R,
+    file_size: u64,
+    path: &Path,
+    threats: &ThreatIndex,
+    yara: &YaraRuleSet,
+) -> std::io::Result<ScanReport> {
     let mut hasher = Sha256::new();
     let mut prefix = Vec::with_capacity(usize::try_from(file_size.min(65_536)).unwrap_or(65_536));
     let mut buf = vec![0u8; 65_536];
 
     loop {
-        let n = file.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -121,6 +135,15 @@ pub fn scan_file_with_yara(
 
     if is_supported_archive(&prefix)
         && file_size <= MAX_ARCHIVE_FILE_BYTES
+        && u64::try_from(prefix.len()).is_ok_and(|len| len == file_size)
+        && let Some(rule_name) = scan_archive_bytes(&prefix, threats, yara)
+    {
+        return Ok(malicious_report(path_str, sha256, file_size, rule_name));
+    }
+
+    if is_supported_archive(&prefix)
+        && file_size <= MAX_ARCHIVE_FILE_BYTES
+        && u64::try_from(prefix.len()).is_ok_and(|len| len < file_size)
         && let Some(rule_name) = scan_archive_file(path, threats, yara)?
     {
         return Ok(malicious_report(path_str, sha256, file_size, rule_name));
@@ -147,20 +170,13 @@ fn malicious_report(path: String, sha256: String, file_size: u64, rule_name: Str
     }
 }
 
-fn scan_archive_file(
-    path: &Path,
+fn scan_archive_bytes(
+    archive_bytes: &[u8],
     threats: &ThreatIndex,
     yara: &YaraRuleSet,
-) -> std::io::Result<Option<String>> {
-    let mut archive_bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_ARCHIVE_FILE_BYTES + 1)
-        .read_to_end(&mut archive_bytes)?;
-    if u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX) > MAX_ARCHIVE_FILE_BYTES {
-        return Ok(None);
-    }
+) -> Option<String> {
     match inspect_archive_bytes(
-        &archive_bytes,
+        archive_bytes,
         &ArchiveLimits::default(),
         &mut |_name, entry| {
             let entry_sha = hex::encode(Sha256::digest(entry));
@@ -176,15 +192,30 @@ fn scan_archive_file(
             yara.match_first(entry)
         },
     ) {
-        Ok(hit) => Ok(hit),
+        Ok(hit) => hit,
         Err(
             ArchiveError::CompressionRatioExceeded
             | ArchiveError::SizeLimitExceeded
             | ArchiveError::DepthExceeded
             | ArchiveError::EntryLimitExceeded,
-        ) => Ok(Some("Heuristic.Archive.DecompressionBomb".to_owned())),
-        Err(ArchiveError::Malformed(_)) => Ok(None),
+        ) => Some("Heuristic.Archive.DecompressionBomb".to_owned()),
+        Err(ArchiveError::Malformed(_)) => None,
     }
+}
+
+fn scan_archive_file(
+    path: &Path,
+    threats: &ThreatIndex,
+    yara: &YaraRuleSet,
+) -> std::io::Result<Option<String>> {
+    let mut archive_bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_ARCHIVE_FILE_BYTES + 1)
+        .read_to_end(&mut archive_bytes)?;
+    if u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX) > MAX_ARCHIVE_FILE_BYTES {
+        return Ok(None);
+    }
+    Ok(scan_archive_bytes(&archive_bytes, threats, yara))
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {

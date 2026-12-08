@@ -35,5 +35,8 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

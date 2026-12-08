@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod engine;
+pub mod fanotify;
 pub mod quarantine;
 pub mod watcher;
 pub mod yara;
