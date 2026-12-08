@@ -7,6 +7,7 @@
 //! - On-download file scanning (`inotify`) and restricted quarantine vault
 
 pub mod auth;
+pub mod feed_store;
 pub mod feeds;
 pub mod network;
 pub mod scanner;
@@ -29,7 +30,7 @@ use eep_core::{
     DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest, EndpointHeartbeat, EngineHealth,
     EventKind, FeedStats, IsolationRequest, PolicyRule, ProblemDetails, ProtectionStatus,
     QuarantineEntry, RestoreRequest, RuleAction, RuleKind, ScanReport, ScanRequest, ScanVerdict,
-    SecurityEvent, ServiceStatus,
+    SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -42,6 +43,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::auth::{AuthPolicy, PeerCreds, PolkitAction};
+use crate::feed_store::{FeedStore, parse_verifying_key_hex};
 use crate::feeds::{ThreatIndex, extract_url_host, normalize_fqdn, parse_ip_or_cidr};
 use crate::network::{dns, nftables};
 use crate::scanner::engine::scan_file;
@@ -114,6 +116,10 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_ENABLE_ONLINE_FEEDS", default_value_t = false)]
     pub enable_online_feeds: bool,
 
+    /// Optional hex-encoded 32-byte Ed25519 public key for verifying signed threat feed bundles.
+    #[arg(long, env = "EEP_FEED_PUBLIC_KEY")]
+    pub feed_public_key: Option<String>,
+
     /// Optional upstream Web API base URL (omitted in local-only mode).
     #[arg(long, env = "EEP_API_URL")]
     pub api_url: Option<String>,
@@ -169,6 +175,7 @@ pub struct ServiceState {
     threats: Arc<RwLock<ThreatIndex>>,
     nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
     auth: AuthPolicy,
+    feed_store: Option<FeedStore>,
     store: Store,
     quarantine_dir: PathBuf,
     nftables_enabled: bool,
@@ -237,6 +244,29 @@ impl ServiceState {
         let existing_rules = store.list_rules()?;
         threats.apply_custom_rules(&existing_rules);
 
+        let feed_store = match &config.feed_public_key {
+            Some(hex_key) if !hex_key.trim().is_empty() => {
+                let verifying_key = parse_verifying_key_hex(hex_key)?;
+                let fs = FeedStore::new(config.data_dir.join("feeds"), verifying_key);
+                match fs.load_last_known_good(&existing_rules, &store) {
+                    Ok(Some((loaded_index, meta))) => {
+                        info!(
+                            version = meta.active_version,
+                            source = %meta.source,
+                            "loaded verified threat feed snapshot"
+                        );
+                        threats = loaded_index;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(error = %err, "failed to load verified feed snapshot; using baseline");
+                    }
+                }
+                Some(fs)
+            }
+            _ => None,
+        };
+
         let auth = if config.enforce_polkit {
             AuthPolicy::Polkit
         } else {
@@ -257,6 +287,7 @@ impl ServiceState {
             threats: Arc::new(RwLock::new(threats)),
             nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             auth,
+            feed_store,
             store,
             quarantine_dir,
             nftables_enabled: config.enable_nftables,
@@ -478,6 +509,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/api/v1/rules", get(get_rules).post(post_rule))
         .route("/api/v1/rules/{id}", delete(delete_rule))
         .route("/api/v1/feeds/update", post(post_feeds_update))
+        .route("/api/v1/feeds/bundle", post(post_feed_bundle))
         .with_state(state)
         .layer(middleware)
 }
@@ -731,6 +763,57 @@ async fn post_feeds_update(
     Ok(Json(feed_stats))
 }
 
+async fn post_feed_bundle(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+    Json(req): Json<SignedFeedBundleRequest>,
+) -> Result<Json<FeedStats>, ServiceError> {
+    state.authorize(PolkitAction::UpdateFeeds, creds).await?;
+    let Some(feed_store) = &state.feed_store else {
+        return Err(ServiceError::BadRequest(
+            "signed threat feed verification key is not configured (--feed-public-key)".to_owned(),
+        ));
+    };
+
+    let (meta, feed_stats) = {
+        let mut guard = state.threats.write().await;
+        let custom_rules = state
+            .store
+            .list_rules()
+            .map_err(|e| ServiceError::Internal(e.to_string()))?;
+        let meta = feed_store
+            .apply_signed_bundle(
+                req.payload.as_bytes(),
+                &req.signature,
+                &mut guard,
+                &custom_rules,
+                &state.store,
+            )
+            .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
+        (meta, guard.stats())
+    };
+    state.sync_nftables().await;
+
+    let event = SecurityEvent {
+        id: Uuid::new_v4(),
+        kind: EventKind::FeedUpdated,
+        severity: AlertSeverity::Low,
+        summary: format!(
+            "Applied signed feed v{} from `{}` ({} IPs, {} FQDNs, {} hashes)",
+            meta.active_version,
+            meta.source,
+            feed_stats.blocked_ips,
+            feed_stats.blocked_fqdns,
+            feed_stats.blocked_hashes
+        ),
+        target: "threat_feeds".to_owned(),
+        rule_name: Some(meta.source),
+        occurred_at: Timestamp::now(),
+    };
+    let _ = state.store.insert_event(&event);
+    Ok(Json(feed_stats))
+}
+
 fn validate_rule_value(kind: RuleKind, raw: &str) -> Result<String, ServiceError> {
     match kind {
         RuleKind::Ip => parse_ip_or_cidr(raw)
@@ -972,6 +1055,7 @@ mod tests {
             upstream_dns: "1.1.1.1:53".parse().expect("valid upstream"),
             enable_watcher: false,
             enable_online_feeds: false,
+            feed_public_key: None,
             api_url: None,
             sync_interval_secs: 30,
             hostname: Some("fedora-test".to_owned()),
@@ -1186,5 +1270,70 @@ mod tests {
             .await
             .expect("router");
         assert_eq!(root_res.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn signed_feed_bundle_endpoint_verifies_and_rejects_tampering() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        use crate::feed_store::FeedBundle;
+
+        let dir = tempdir().expect("tempdir");
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let mut config = test_config(dir.path().to_path_buf());
+        config.feed_public_key = Some(hex::encode(signing_key.verifying_key().to_bytes()));
+
+        let state = ServiceState::in_memory(&config, dir.path().join("quarantine"))
+            .expect("in-memory state");
+        let app = build_router(state);
+
+        let bundle = FeedBundle {
+            version: 1,
+            published_at: Timestamp::now(),
+            source: "router_test_feed".to_owned(),
+            blocked_ips: vec!["192.0.2.77/32".to_owned()],
+            blocked_fqdns: vec!["signed-c2.eep.example".to_owned()],
+            blocked_urls: Vec::new(),
+            blocked_hashes: Vec::new(),
+        };
+        let payload = serde_json::to_string(&bundle).expect("serialize bundle");
+        let sig = signing_key.sign(payload.as_bytes());
+        let valid_req = SignedFeedBundleRequest {
+            payload: payload.clone(),
+            signature: hex::encode(sig.to_bytes()),
+        };
+
+        let ok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/feeds/bundle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&valid_req).expect("json")))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(ok_res.status(), StatusCode::OK);
+
+        let tampered_req = SignedFeedBundleRequest {
+            payload: format!("{payload} "),
+            signature: valid_req.signature,
+        };
+        let bad_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/feeds/bundle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&tampered_req).expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
     }
 }

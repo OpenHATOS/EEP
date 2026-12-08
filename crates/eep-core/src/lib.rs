@@ -199,6 +199,8 @@ pub enum EventKind {
     FileRestored,
     /// Threat intelligence feeds were refreshed.
     FeedUpdated,
+    /// A threat intelligence feed update failed verification or parsing and rolled back.
+    FeedRollback,
 }
 
 /// Persisted security event displayed in `eep-cli` and `eep-gui`.
@@ -355,6 +357,15 @@ pub struct IsolationRequest {
 pub struct DnsBypassProtectionRequest {
     /// `true` to block direct outbound DNS/`DoT`/`DoH` egress; `false` to disable bypass blocking.
     pub enabled: bool,
+}
+
+/// Request payload to apply a detached Ed25519-signed threat feed bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedFeedBundleRequest {
+    /// Raw JSON payload of the versioned threat feed bundle.
+    pub payload: String,
+    /// Hex-encoded 64-byte detached Ed25519 signature over `payload`.
+    pub signature: String,
 }
 
 /// RFC 9457 Problem Details payload for structured HTTP API errors.
