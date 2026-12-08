@@ -220,6 +220,10 @@ criteria = "safe-to-deploy"
 version = "2.5.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.const-oid]]
+version = "0.10.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.core-graphics]]
 version = "0.23.2"
 criteria = "safe-to-deploy"
