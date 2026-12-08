@@ -115,6 +115,7 @@ scp -q -i "${WORK_DIR}/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHosts
     "${REPO_ROOT}/target/debug/eep-gui" \
     "${REPO_ROOT}/deploy/fedora/eep-service.service" \
     "${REPO_ROOT}/deploy/fedora/eep-gui.desktop" \
+    "${REPO_ROOT}/deploy/fedora/org.openhatos.eep.policy" \
     "${REPO_ROOT}/deploy/fedora/install.sh" \
     "${REPO_ROOT}/tests/vm/guest-functional-tests.sh" \
     eep@127.0.0.1:/tmp/eep-bins/
