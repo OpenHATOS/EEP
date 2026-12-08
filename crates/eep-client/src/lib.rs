@@ -8,9 +8,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use eep_core::{
-    CreateRuleRequest, DnsBypassProtectionRequest, EndpointHeartbeat, EndpointRecord, EventPage,
-    FeedStats, FleetStatus, IsolationRequest, PolicyRule, ProcessNode, QuarantineEntry,
-    RestoreRequest, ScanReport, ScanRequest, SecurityEvent, ServiceStatus,
+    CreateRuleRequest, CreateSnapshotRequest, DnsBypassProtectionRequest, EndpointHeartbeat,
+    EndpointRecord, EventPage, FeedStats, FleetStatus, IsolationRequest, PolicyRule, ProcessNode,
+    QuarantineEntry, RestoreRequest, RollbackRestoreRequest, RollbackRestoreResponse, ScanReport,
+    ScanRequest, SecurityEvent, ServiceStatus, SnapshotRecord,
 };
 use thiserror::Error;
 use url::Url;
@@ -274,6 +275,63 @@ impl LocalServiceClient {
         url.query_pairs_mut()
             .append_pair("limit", &limit.to_string());
         let response = self.http.get(url).send().await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Lists Btrfs rollback snapshots recorded by `eep-service`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or returns a non-2xx status.
+    pub async fn list_snapshots(&self) -> Result<Vec<SnapshotRecord>, ClientError> {
+        let response = self
+            .http
+            .get(self.endpoint("api/v1/rollback/snapshots")?)
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Creates a new read-only Btrfs rollback snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Btrfs is unavailable or authorization fails.
+    pub async fn create_snapshot(
+        &self,
+        reason: Option<String>,
+    ) -> Result<SnapshotRecord, ClientError> {
+        let response = self
+            .http
+            .post(self.endpoint("api/v1/rollback/snapshots")?)
+            .json(&CreateSnapshotRequest { reason })
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Restores a file from a Btrfs rollback snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot or target file is invalid or authorization fails.
+    pub async fn restore_from_snapshot(
+        &self,
+        snapshot_id: &str,
+        target_path: &str,
+    ) -> Result<RollbackRestoreResponse, ClientError> {
+        let response = self
+            .http
+            .post(self.endpoint("api/v1/rollback/restore")?)
+            .json(&RollbackRestoreRequest {
+                snapshot_id: snapshot_id.to_owned(),
+                target_path: target_path.to_owned(),
+            })
+            .send()
+            .await?;
         let response = check_status(response).await?;
         Ok(response.json().await?)
     }

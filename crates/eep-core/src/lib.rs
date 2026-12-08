@@ -71,6 +71,9 @@ pub struct EngineHealth {
     /// Whether ransomware canary and entropy-burst protection is active.
     #[serde(default)]
     pub ransomware_guard_active: bool,
+    /// Whether Btrfs snapshot-backed rollback is available on the host.
+    #[serde(default)]
+    pub btrfs_rollback_available: bool,
     /// Directories currently watched for downloaded files.
     pub watched_dirs: Vec<String>,
 }
@@ -283,6 +286,52 @@ pub struct EventPage {
     pub next_cursor: u64,
 }
 
+/// Metadata for a read-only Btrfs rollback snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRecord {
+    /// Unique snapshot identifier (e.g., `eep-1733660000-a1b2`).
+    pub id: String,
+    /// Source subvolume path that was snapshotted (e.g., `/home`).
+    pub source_subvolume: String,
+    /// Filesystem path of the read-only snapshot directory.
+    pub snapshot_path: String,
+    /// Optional human-readable reason for the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Timestamp when the snapshot was created.
+    pub created_at: Timestamp,
+    /// Whether the snapshot is read-only.
+    pub read_only: bool,
+}
+
+/// Request payload to create a new Btrfs rollback snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateSnapshotRequest {
+    /// Optional human-readable reason for creating the snapshot.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Request payload to restore a file from a Btrfs rollback snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackRestoreRequest {
+    /// Snapshot identifier returned by `GET /api/v1/rollback/snapshots`.
+    pub snapshot_id: String,
+    /// Absolute path of the file to restore inside the snapshotted subvolume.
+    pub target_path: String,
+}
+
+/// Response returned after restoring a file from a Btrfs rollback snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackRestoreResponse {
+    /// Snapshot identifier used for the restore.
+    pub snapshot_id: String,
+    /// Path that was restored.
+    pub restored_path: String,
+    /// Number of bytes written to the restored file.
+    pub bytes_restored: u64,
+}
+
 /// Metadata for a file stored inside the local quarantine vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineEntry {
@@ -475,6 +524,7 @@ mod tests {
                 download_watcher_active: true,
                 process_monitor_active: true,
                 ransomware_guard_active: true,
+                btrfs_rollback_available: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

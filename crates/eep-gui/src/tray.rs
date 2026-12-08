@@ -240,6 +240,7 @@ mod tests {
                 download_watcher_active: healthy,
                 process_monitor_active: healthy,
                 ransomware_guard_active: healthy,
+                btrfs_rollback_available: healthy,
                 watched_dirs: Vec::new(),
             },
             feed_stats: FeedStats::default(),
