@@ -9,6 +9,8 @@ use std::time::Duration;
 use eep_core::{ScanReport, ScanVerdict};
 use thiserror::Error;
 
+/// Bounded audit-event queue capacity for `fanotify` denial logging.
+const MAX_PENDING_AUDIT_EVENTS: usize = 256;
 /// Maximum concurrent `fanotify` permission-event scans in flight.
 const MAX_CONCURRENT_SCANS: usize = 8;
 
@@ -147,6 +149,7 @@ pub enum FanotifyError {
 pub struct FanotifyHandle {
     shutdown: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    audit_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for FanotifyHandle {
@@ -169,6 +172,9 @@ impl Drop for FanotifyHandle {
         self.shutdown.store(true, Ordering::Relaxed);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+        if let Some(audit_handle) = self.audit_thread.take() {
+            let _ = audit_handle.join();
         }
     }
 }
@@ -231,8 +237,8 @@ mod linux_impl {
 
     use super::{
         Arc, AtomicBool, CacheKey, FanotifyDecision, FanotifyError, FanotifyHandle, FanotifyPolicy,
-        MAX_CONCURRENT_SCANS, Ordering, Path, PathBuf, VerdictCache, evaluate_timed_scan,
-        is_within_watched_dirs,
+        MAX_CONCURRENT_SCANS, MAX_PENDING_AUDIT_EVENTS, Ordering, Path, PathBuf, VerdictCache,
+        evaluate_timed_scan, is_within_watched_dirs,
     };
     use crate::feeds::ThreatIndex;
     use crate::scanner::engine::{has_non_exec_extension, scan_reader_with_yara};
@@ -296,6 +302,27 @@ mod linux_impl {
             ));
         }
 
+        let (audit_tx, audit_rx) =
+            std::sync::mpsc::sync_channel::<SecurityEvent>(MAX_PENDING_AUDIT_EVENTS);
+        let audit_store = store;
+        let audit_thread = std::thread::Builder::new()
+            .name("eep-fanotify-audit".to_owned())
+            .spawn(move || {
+                for event in audit_rx {
+                    if let Err(err) = audit_store.insert_event(&event) {
+                        warn!(
+                            error = %err,
+                            target = %event.target,
+                            "failed to persist fanotify execution_blocked event"
+                        );
+                    }
+                }
+            })
+            .map_err(|err| {
+                active_flag.store(false, Ordering::Relaxed);
+                FanotifyError::InitFailed(err.to_string())
+            })?;
+
         let fanotify = Arc::new(fanotify);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_worker = Arc::clone(&shutdown);
@@ -316,7 +343,7 @@ mod linux_impl {
                     policy,
                     &threats,
                     &yara_rules,
-                    &store,
+                    &audit_tx,
                     &policy_gen,
                     &runtime_handle,
                     &shutdown_worker,
@@ -330,7 +357,29 @@ mod linux_impl {
         Ok(FanotifyHandle {
             shutdown,
             thread: Some(thread),
+            audit_thread: Some(audit_thread),
         })
+    }
+
+    fn contains_symlink_component(dir: &Path) -> bool {
+        let abs = if dir.is_relative() {
+            let Ok(cwd) = std::env::current_dir() else {
+                return true;
+            };
+            cwd.join(dir)
+        } else {
+            dir.to_path_buf()
+        };
+        let mut prefix = PathBuf::new();
+        for comp in abs.components() {
+            prefix.push(comp);
+            if matches!(comp, std::path::Component::Normal(_))
+                && std::fs::symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn mark_watch_directories(
@@ -347,17 +396,16 @@ mod linux_impl {
                 warn!(dir = %dir.display(), "skipping symlink or non-directory fanotify watch target");
                 continue;
             }
-            let Ok(canon) = std::fs::canonicalize(&dir) else {
-                continue;
-            };
-            if canon != dir {
+            if contains_symlink_component(&dir) {
                 warn!(
                     dir = %dir.display(),
-                    canonical = %canon.display(),
-                    "skipping watch directory whose canonical path traverses symlinks"
+                    "skipping watch directory whose path traverses symlinks"
                 );
                 continue;
             }
+            let Ok(canon) = std::fs::canonicalize(&dir) else {
+                continue;
+            };
             let Ok(meta) = std::fs::metadata(&canon) else {
                 continue;
             };
@@ -408,7 +456,7 @@ mod linux_impl {
         policy: FanotifyPolicy,
         threats: &Arc<RwLock<ThreatIndex>>,
         yara_rules: &Arc<YaraRuleSet>,
-        store: &Store,
+        audit_tx: &std::sync::mpsc::SyncSender<SecurityEvent>,
         policy_gen: &Arc<AtomicU64>,
         runtime_handle: &tokio::runtime::Handle,
         shutdown: &AtomicBool,
@@ -448,7 +496,7 @@ mod linux_impl {
                     &scan_slots,
                     threats,
                     yara_rules,
-                    store,
+                    audit_tx,
                     policy_gen,
                     runtime_handle,
                 );
@@ -470,7 +518,7 @@ mod linux_impl {
         scan_slots: &Arc<Semaphore>,
         threats: &Arc<RwLock<ThreatIndex>>,
         yara_rules: &Arc<YaraRuleSet>,
-        store: &Store,
+        audit_tx: &std::sync::mpsc::SyncSender<SecurityEvent>,
         policy_gen: &Arc<AtomicU64>,
         runtime_handle: &tokio::runtime::Handle,
     ) {
@@ -521,14 +569,7 @@ mod linux_impl {
         if let Ok(mut guard) = cache.lock()
             && let Some(cached) = guard.get(&cache_key).cloned()
         {
-            respond_and_record(
-                fanotify,
-                &event,
-                &resolved_path,
-                &cached,
-                store,
-                runtime_handle,
-            );
+            respond_and_record(fanotify, &event, &resolved_path, &cached, audit_tx);
             return;
         }
 
@@ -539,8 +580,7 @@ mod linux_impl {
         let slots_c = Arc::clone(scan_slots);
         let threats_c = Arc::clone(threats);
         let yara_c = Arc::clone(yara_rules);
-        let store_c = store.clone();
-        let handle_c = runtime_handle.clone();
+        let audit_tx_c = audit_tx.clone();
         let file_size = meta.len();
         let deadline = tokio::time::Instant::now() + policy.timeout;
 
@@ -565,14 +605,7 @@ mod linux_impl {
             if cacheable && let Ok(mut guard) = cache_c.lock() {
                 guard.insert(cache_key, decision.clone());
             }
-            respond_and_record(
-                &fanotify_c,
-                &event,
-                &resolved_path,
-                &decision,
-                &store_c,
-                &handle_c,
-            );
+            respond_and_record(&fanotify_c, &event, &resolved_path, &decision, &audit_tx_c);
         });
     }
 
@@ -581,8 +614,7 @@ mod linux_impl {
         event: &FanotifyEvent,
         resolved_path: &Path,
         decision: &FanotifyDecision,
-        store: &Store,
-        runtime_handle: &tokio::runtime::Handle,
+        audit_tx: &std::sync::mpsc::SyncSender<SecurityEvent>,
     ) {
         let Some(fd) = event.fd() else {
             return;
@@ -609,13 +641,9 @@ mod linux_impl {
                 occurred_at: Timestamp::now(),
                 process: None,
             };
-            let store_c = store.clone();
-            let path_display = resolved_path.display().to_string();
-            runtime_handle.spawn_blocking(move || {
-                if let Err(err) = store_c.insert_event(&security_event) {
-                    warn!(error = %err, path = %path_display, "failed to persist fanotify execution_blocked event");
-                }
-            });
+            if let Err(err) = audit_tx.try_send(security_event) {
+                warn!(error = %err, path = %resolved_path.display(), "dropping fanotify execution_blocked audit event");
+            }
             debug!(pid = event.pid(), path = %resolved_path.display(), "denied execution via fanotify");
         }
     }
