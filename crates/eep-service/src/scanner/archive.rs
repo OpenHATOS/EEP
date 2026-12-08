@@ -2,7 +2,7 @@
 
 use std::io::{Cursor, Read};
 
-use flate2::read::{DeflateDecoder, GzDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use thiserror::Error;
 
 /// Strict resource limits enforced while unpacking nested archives.
@@ -132,7 +132,7 @@ where
 
     match format {
         ArchiveFormat::Gzip => {
-            let decoder = GzDecoder::new(Cursor::new(data));
+            let decoder = MultiGzDecoder::new(Cursor::new(data));
             let decompressed = read_bounded(
                 decoder,
                 data.len(),
@@ -174,11 +174,12 @@ where
         return Err(ArchiveError::SizeLimitExceeded);
     }
 
-    if detect_archive_format(bytes).is_some()
-        && let Some(hit) =
-            inspect_recursive(bytes, depth + 1, entry_name, limits, state, inspect_entry)?
-    {
-        return Ok(Some(hit));
+    if detect_archive_format(bytes).is_some() {
+        match inspect_recursive(bytes, depth + 1, entry_name, limits, state, inspect_entry) {
+            Ok(Some(hit)) => return Ok(Some(hit)),
+            Ok(None) | Err(ArchiveError::Malformed(_)) => {}
+            Err(limit_err) => return Err(limit_err),
+        }
     }
 
     if let Some(rule) = inspect_entry(entry_name, bytes) {
@@ -264,7 +265,7 @@ where
             .checked_add(padded_size)
             .ok_or(ArchiveError::SizeLimitExceeded)?;
 
-        // Inspect regular files ('0' or '\0').
+        // Inspect regular files ('0' or '\0'), and still count skipped records against max_entries.
         if typeflag == b'0' || typeflag == 0 {
             let full_name = if prefix_path.is_empty() {
                 name
@@ -275,6 +276,11 @@ where
                 handle_extracted_entry(&full_name, payload, depth, limits, state, inspect_entry)?
             {
                 return Ok(Some(hit));
+            }
+        } else {
+            state.entries_seen += 1;
+            if state.entries_seen > limits.max_entries {
+                return Err(ArchiveError::EntryLimitExceeded);
             }
         }
     }
@@ -426,9 +432,27 @@ fn find_zip_eocd(data: &[u8]) -> Option<usize> {
         return None;
     }
     let min_pos = data.len().saturating_sub(22 + 65_535);
-    (min_pos..=data.len() - 22)
-        .rev()
-        .find(|&pos| data.get(pos..pos + 4) == Some(b"PK\x05\x06"))
+    (min_pos..=data.len() - 22).rev().find(|&pos| {
+        if data.get(pos..pos + 4) != Some(b"PK\x05\x06") {
+            return false;
+        }
+        let Ok(comment_len) = read_u16_le(data, pos + 20) else {
+            return false;
+        };
+        if pos + 22 + usize::from(comment_len) != data.len() {
+            return false;
+        }
+        let (Ok(cd_size), Ok(cd_offset)) =
+            (read_u32_le(data, pos + 12), read_u32_le(data, pos + 16))
+        else {
+            return false;
+        };
+        usize::try_from(cd_offset)
+            .ok()
+            .zip(usize::try_from(cd_size).ok())
+            .and_then(|(off, sz)| off.checked_add(sz))
+            .is_some_and(|end| end <= pos)
+    })
 }
 
 fn read_u16_le(data: &[u8], offset: usize) -> Result<u16, ArchiveError> {
@@ -603,6 +627,29 @@ mod tests {
         assert!(
             inspect_archive_bytes(truncated_zip, &ArchiveLimits::default(), &mut |_, _| None)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn scans_all_concatenated_gzip_members() {
+        let mut gz1 = GzEncoder::new(Vec::new(), Compression::default());
+        gz1.write_all(b"benign first member").expect("gz1 write");
+        let mut combined = gz1.finish().expect("gz1 finish");
+
+        let mut gz2 = GzEncoder::new(Vec::new(), Compression::default());
+        gz2.write_all(EICAR_SIGNATURE).expect("gz2 write");
+        combined.extend_from_slice(&gz2.finish().expect("gz2 finish"));
+
+        let hit =
+            inspect_archive_bytes(&combined, &ArchiveLimits::default(), &mut |_name, data| {
+                data.windows(EICAR_SIGNATURE.len())
+                    .any(|w| w == EICAR_SIGNATURE)
+                    .then(|| "EICAR-Test-Signature".to_owned())
+            })
+            .expect("multi-member gz inspect");
+        assert_eq!(
+            hit.as_deref(),
+            Some("Archive(gzip-stream):EICAR-Test-Signature")
         );
     }
 }

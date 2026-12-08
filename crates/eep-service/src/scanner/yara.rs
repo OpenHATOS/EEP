@@ -5,10 +5,14 @@
 //! conditions (`and`, `or`, `not`, parentheses, `$id`, `any of them`, `all of them`, `<N> of them`).
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use thiserror::Error;
 use tracing::{info, warn};
+
+const MAX_CONDITION_TOKENS: usize = 256;
+const MAX_CONDITION_DEPTH: usize = 32;
 
 /// Errors returned when parsing YARA rules.
 #[derive(Debug, Error)]
@@ -130,8 +134,13 @@ impl YaraRuleSet {
     /// Missing directories return an empty rule set; malformed files are logged and skipped.
     #[must_use]
     pub fn load_from_dir(dir: &Path) -> Self {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return Self::default();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                warn!(dir = %dir.display(), error = %err, "failed to read YARA rules directory");
+                return Self::default();
+            }
         };
 
         let mut paths: Vec<_> = entries
@@ -210,12 +219,10 @@ pub fn parse_rules(source: &str) -> Result<Vec<YaraRule>, YaraError> {
             }
             break;
         }
-        if let Some(after_mod) = rest
-            .strip_prefix("private ")
-            .or_else(|| rest.strip_prefix("global "))
-        {
-            rest = after_mod.trim_start();
-            continue;
+        if rest.starts_with("private ") || rest.starts_with("global ") {
+            return Err(YaraError::Syntax(
+                "unsupported `private`/`global` rule modifier".to_owned(),
+            ));
         }
 
         let after_kw = rest
@@ -367,7 +374,11 @@ fn find_section_keyword(haystack: &str, keyword: &str) -> Option<usize> {
             i += 1;
             continue;
         }
-        if haystack[i..].starts_with(keyword) {
+        if haystack
+            .as_bytes()
+            .get(i..)
+            .is_some_and(|s| s.starts_with(keyword.as_bytes()))
+        {
             let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
             if prev_ok {
                 return Some(i);
@@ -380,38 +391,38 @@ fn find_section_keyword(haystack: &str, keyword: &str) -> Option<usize> {
 
 fn parse_strings_section(section: &str) -> Result<Vec<(String, Pattern)>, YaraError> {
     let mut out = Vec::new();
-    for raw_line in section.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((id_part, rhs)) = line.split_once('=') else {
+    let mut rest = section.trim();
+
+    while !rest.is_empty() {
+        let Some((id_raw, after_eq)) = rest.split_once('=') else {
             return Err(YaraError::Syntax(format!(
-                "invalid string definition `{line}`"
+                "invalid string definition near `{rest}`"
             )));
         };
-        let id = id_part.trim();
-        if !id.starts_with('$') || id.len() < 2 {
+        let id = id_raw.trim();
+        if !id.starts_with('$') || id.len() < 2 || id.contains(char::is_whitespace) {
             return Err(YaraError::Syntax(format!(
-                "string identifier `{id}` must start with `$`"
+                "invalid string identifier `{id}`"
             )));
         }
-        let rhs = rhs.trim();
-        let pattern = if rhs.starts_with('"') {
-            parse_text_pattern(rhs)?
+
+        let rhs = after_eq.trim_start();
+        let (pattern, next_rest) = if rhs.starts_with('"') {
+            parse_text_pattern_prefix(rhs)?
         } else if rhs.starts_with('{') {
-            parse_hex_pattern(rhs)?
+            parse_hex_pattern_prefix(rhs)?
         } else {
             return Err(YaraError::Syntax(format!(
                 "unsupported pattern syntax for `{id}`"
             )));
         };
         out.push((id.to_owned(), pattern));
+        rest = next_rest.trim_start();
     }
     Ok(out)
 }
 
-fn parse_text_pattern(rhs: &str) -> Result<Pattern, YaraError> {
+fn parse_text_pattern_prefix(rhs: &str) -> Result<(Pattern, &str), YaraError> {
     let bytes = rhs.as_bytes();
     let mut i = 1;
     let mut decoded = Vec::new();
@@ -459,24 +470,48 @@ fn parse_text_pattern(rhs: &str) -> Result<Pattern, YaraError> {
         return Err(YaraError::Syntax("unterminated string literal".to_owned()));
     }
 
-    let modifiers = rhs[i..].split_whitespace().collect::<Vec<_>>();
-    let nocase = modifiers.contains(&"nocase");
-    let has_wide = modifiers.contains(&"wide");
-    let has_ascii = modifiers.contains(&"ascii") || !has_wide;
+    let mut nocase = false;
+    let mut has_wide = false;
+    let mut has_ascii = false;
+    let mut tail = &rhs[i..];
 
-    Ok(Pattern::Text {
-        bytes: decoded,
-        nocase,
-        ascii: has_ascii,
-        wide: has_wide,
-    })
+    loop {
+        let trimmed = tail.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('$') {
+            tail = trimmed;
+            break;
+        }
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let mod_tok = &trimmed[..end];
+        match mod_tok {
+            "nocase" => nocase = true,
+            "wide" => has_wide = true,
+            "ascii" => has_ascii = true,
+            other => {
+                return Err(YaraError::Syntax(format!(
+                    "unsupported text modifier `{other}`"
+                )));
+            }
+        }
+        tail = &trimmed[end..];
+    }
+
+    Ok((
+        Pattern::Text {
+            bytes: decoded,
+            nocase,
+            ascii: has_ascii || !has_wide,
+            wide: has_wide,
+        },
+        tail,
+    ))
 }
 
-fn parse_hex_pattern(rhs: &str) -> Result<Pattern, YaraError> {
-    let inner = rhs
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
+fn parse_hex_pattern_prefix(rhs: &str) -> Result<(Pattern, &str), YaraError> {
+    let close = rhs
+        .find('}')
         .ok_or_else(|| YaraError::Syntax("unterminated hex pattern `{ ... }`".to_owned()))?;
+    let inner = &rhs[1..close];
 
     let mut mask = Vec::new();
     for tok in inner.split_whitespace() {
@@ -495,7 +530,7 @@ fn parse_hex_pattern(rhs: &str) -> Result<Pattern, YaraError> {
     if mask.is_empty() {
         return Err(YaraError::Syntax("empty hex pattern".to_owned()));
     }
-    Ok(Pattern::Hex(mask))
+    Ok((Pattern::Hex(mask), &rhs[close + 1..]))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,28 +549,28 @@ enum Token {
 }
 
 fn tokenize_condition(src: &str) -> Result<Vec<Token>, YaraError> {
-    let raw: Vec<&str> = src
-        .split_whitespace()
-        .flat_map(|w| {
-            // Separate leading '(' and trailing ')' from identifiers.
-            let mut parts = Vec::new();
-            let mut cur = w;
-            while let Some(rest) = cur.strip_prefix('(') {
-                parts.push("(");
-                cur = rest;
+    let mut raw = Vec::new();
+    for word in src.split_whitespace() {
+        let mut start = 0usize;
+        for (idx, ch) in word.char_indices() {
+            if ch == '(' || ch == ')' {
+                if idx > start {
+                    raw.push(&word[start..idx]);
+                }
+                raw.push(&word[idx..=idx]);
+                start = idx + 1;
             }
-            let mut trailing = 0usize;
-            while let Some(rest) = cur.strip_suffix(')') {
-                trailing += 1;
-                cur = rest;
-            }
-            if !cur.is_empty() {
-                parts.push(cur);
-            }
-            parts.extend(std::iter::repeat_n(")", trailing));
-            parts
-        })
-        .collect();
+        }
+        if start < word.len() {
+            raw.push(&word[start..]);
+        }
+    }
+
+    if raw.len() > MAX_CONDITION_TOKENS {
+        return Err(YaraError::Syntax(
+            "condition exceeds maximum token budget".to_owned(),
+        ));
+    }
 
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -560,6 +595,9 @@ fn tokenize_condition(src: &str) -> Result<Vec<Token>, YaraError> {
                 let count = num.parse::<usize>().map_err(|_| {
                     YaraError::Syntax(format!("invalid `<N> of them` count `{num}`"))
                 })?;
+                if count == 0 {
+                    return Err(YaraError::Syntax("`0 of them` is not permitted".to_owned()));
+                }
                 tokens.push(Token::AtLeastOfThem(count));
                 i += 2;
             }
@@ -580,7 +618,7 @@ fn tokenize_condition(src: &str) -> Result<Vec<Token>, YaraError> {
 fn parse_condition(src: &str) -> Result<Condition, YaraError> {
     let tokens = tokenize_condition(src)?;
     let mut pos = 0;
-    let cond = parse_or(&tokens, &mut pos)?;
+    let cond = parse_or(&tokens, &mut pos, 0)?;
     if pos != tokens.len() {
         return Err(YaraError::Syntax(
             "unexpected trailing tokens in condition".to_owned(),
@@ -589,42 +627,62 @@ fn parse_condition(src: &str) -> Result<Condition, YaraError> {
     Ok(cond)
 }
 
-fn parse_or(tokens: &[Token], pos: &mut usize) -> Result<Condition, YaraError> {
-    let mut lhs = parse_and(tokens, pos)?;
+fn parse_or(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<Condition, YaraError> {
+    if depth > MAX_CONDITION_DEPTH {
+        return Err(YaraError::Syntax(
+            "condition exceeds maximum nesting depth".to_owned(),
+        ));
+    }
+    let mut lhs = parse_and(tokens, pos, depth + 1)?;
     while tokens.get(*pos) == Some(&Token::Or) {
         *pos += 1;
-        let rhs = parse_and(tokens, pos)?;
+        let rhs = parse_and(tokens, pos, depth + 1)?;
         lhs = Condition::Or(Box::new(lhs), Box::new(rhs));
     }
     Ok(lhs)
 }
 
-fn parse_and(tokens: &[Token], pos: &mut usize) -> Result<Condition, YaraError> {
-    let mut lhs = parse_not(tokens, pos)?;
+fn parse_and(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<Condition, YaraError> {
+    if depth > MAX_CONDITION_DEPTH {
+        return Err(YaraError::Syntax(
+            "condition exceeds maximum nesting depth".to_owned(),
+        ));
+    }
+    let mut lhs = parse_not(tokens, pos, depth + 1)?;
     while tokens.get(*pos) == Some(&Token::And) {
         *pos += 1;
-        let rhs = parse_not(tokens, pos)?;
+        let rhs = parse_not(tokens, pos, depth + 1)?;
         lhs = Condition::And(Box::new(lhs), Box::new(rhs));
     }
     Ok(lhs)
 }
 
-fn parse_not(tokens: &[Token], pos: &mut usize) -> Result<Condition, YaraError> {
+fn parse_not(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<Condition, YaraError> {
+    if depth > MAX_CONDITION_DEPTH {
+        return Err(YaraError::Syntax(
+            "condition exceeds maximum nesting depth".to_owned(),
+        ));
+    }
     if tokens.get(*pos) == Some(&Token::Not) {
         *pos += 1;
-        return Ok(Condition::Not(Box::new(parse_not(tokens, pos)?)));
+        return Ok(Condition::Not(Box::new(parse_not(tokens, pos, depth + 1)?)));
     }
-    parse_primary(tokens, pos)
+    parse_primary(tokens, pos, depth + 1)
 }
 
-fn parse_primary(tokens: &[Token], pos: &mut usize) -> Result<Condition, YaraError> {
+fn parse_primary(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<Condition, YaraError> {
+    if depth > MAX_CONDITION_DEPTH {
+        return Err(YaraError::Syntax(
+            "condition exceeds maximum nesting depth".to_owned(),
+        ));
+    }
     let tok = tokens
         .get(*pos)
         .ok_or_else(|| YaraError::Syntax("unexpected end of condition".to_owned()))?;
     *pos += 1;
     match tok {
         Token::LParen => {
-            let inner = parse_or(tokens, pos)?;
+            let inner = parse_or(tokens, pos, depth + 1)?;
             if tokens.get(*pos) != Some(&Token::RParen) {
                 return Err(YaraError::Syntax("missing closing `)`".to_owned()));
             }

@@ -113,15 +113,10 @@ pub fn scan_file_with_yara(
         });
     }
 
-    if let Some(rule_name) = yara.match_first(&prefix) {
-        return Ok(ScanReport {
-            path: path_str,
-            sha256,
-            file_size,
-            verdict: ScanVerdict::Malicious,
-            rule_name: Some(rule_name),
-            quarantined_id: None,
-        });
+    if u64::try_from(prefix.len()).is_ok_and(|len| len == file_size)
+        && let Some(rule_name) = yara.match_first(&prefix)
+    {
+        return Ok(malicious_report(path_str, sha256, file_size, rule_name));
     }
 
     if is_supported_archive(&prefix)
@@ -157,7 +152,13 @@ fn scan_archive_file(
     threats: &ThreatIndex,
     yara: &YaraRuleSet,
 ) -> std::io::Result<Option<String>> {
-    let archive_bytes = std::fs::read(path)?;
+    let mut archive_bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_ARCHIVE_FILE_BYTES + 1)
+        .read_to_end(&mut archive_bytes)?;
+    if u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX) > MAX_ARCHIVE_FILE_BYTES {
+        return Ok(None);
+    }
     match inspect_archive_bytes(
         &archive_bytes,
         &ArchiveLimits::default(),
