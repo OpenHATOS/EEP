@@ -55,6 +55,8 @@ pub enum PolkitAction {
     UpdateFeeds,
     /// Trigger an immediate upstream API sync.
     TriggerSync,
+    /// Create Btrfs rollback snapshots or restore files from snapshots.
+    ManageRollback,
 }
 
 impl PolkitAction {
@@ -68,6 +70,7 @@ impl PolkitAction {
             Self::ManagePolicy => "org.openhatos.eep.manage-policy",
             Self::UpdateFeeds => "org.openhatos.eep.update-feeds",
             Self::TriggerSync => "org.openhatos.eep.trigger-sync",
+            Self::ManageRollback => "org.openhatos.eep.manage-rollback",
         }
     }
 }

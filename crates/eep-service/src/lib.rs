@@ -11,6 +11,7 @@ pub mod detection;
 pub mod feed_store;
 pub mod feeds;
 pub mod network;
+pub mod recovery;
 pub mod scanner;
 pub mod store;
 
@@ -27,11 +28,12 @@ use axum::{Json, Router};
 use clap::Parser;
 use eep_client::ApiClient;
 use eep_core::{
-    AlertSeverity, CreateRuleRequest, DEFAULT_DATA_DIR, DEFAULT_DNS_LISTEN_ADDR,
-    DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest, EndpointHeartbeat, EngineHealth,
-    EventKind, EventPage, FeedStats, IsolationRequest, PolicyRule, ProblemDetails, ProcessNode,
-    ProtectionStatus, QuarantineEntry, RestoreRequest, RuleAction, RuleKind, ScanReport,
-    ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
+    AlertSeverity, CreateRuleRequest, CreateSnapshotRequest, DEFAULT_DATA_DIR,
+    DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest,
+    EndpointHeartbeat, EngineHealth, EventKind, EventPage, FeedStats, IsolationRequest, PolicyRule,
+    ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry, RestoreRequest,
+    RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, ScanRequest,
+    ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest, SnapshotRecord,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -126,6 +128,14 @@ pub struct ServiceConfig {
     #[arg(long = "canary-dir")]
     pub canary_dirs: Vec<PathBuf>,
 
+    /// Source filesystem/subvolume path for Btrfs rollback snapshots.
+    #[arg(long, env = "EEP_SNAPSHOT_SOURCE", default_value = "/home")]
+    pub snapshot_source: PathBuf,
+
+    /// Maximum number of retained Btrfs rollback snapshots.
+    #[arg(long, env = "EEP_MAX_SNAPSHOTS", default_value_t = 24)]
+    pub max_snapshots: usize,
+
     /// Allow fetching live online threat feeds (Feodo Tracker, `URLhaus`).
     #[arg(long, env = "EEP_ENABLE_ONLINE_FEEDS", default_value_t = false)]
     pub enable_online_feeds: bool,
@@ -192,6 +202,7 @@ pub struct ServiceState {
     auth: AuthPolicy,
     feed_store: Option<FeedStore>,
     process_cache: Arc<RwLock<detection::process::ProcessLineageCache>>,
+    btrfs: Arc<recovery::btrfs::BtrfsManager>,
     store: Store,
     quarantine_dir: PathBuf,
     nftables_enabled: bool,
@@ -293,13 +304,26 @@ impl ServiceState {
             AuthPolicy::Disabled
         };
 
+        let btrfs = Arc::new(recovery::btrfs::BtrfsManager::new(
+            config.snapshot_source.clone(),
+            config.data_dir.join("snapshots"),
+            recovery::btrfs::RetentionPolicy {
+                max_snapshots: config.max_snapshots,
+                ..recovery::btrfs::RetentionPolicy::default()
+            },
+        ));
+        let engine_health = EngineHealth {
+            btrfs_rollback_available: btrfs.is_available(),
+            ..EngineHealth::default()
+        };
+
         Ok(Self {
             inner: Arc::new(RwLock::new(InnerState {
                 endpoint_id: Uuid::new_v4(),
                 hostname,
                 os: std::env::consts::OS.to_owned(),
                 protection_status: ProtectionStatus::Protected,
-                engine_health: EngineHealth::default(),
+                engine_health,
                 dns_bypass_protection: config.block_dns_bypass,
                 api_connected: false,
                 last_sync_at: None,
@@ -310,6 +334,7 @@ impl ServiceState {
             auth,
             feed_store,
             process_cache: Arc::new(RwLock::new(detection::process::ProcessLineageCache::new())),
+            btrfs,
             store,
             quarantine_dir,
             nftables_enabled: config.enable_nftables,
@@ -542,6 +567,11 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/api/v1/rules/{id}", delete(delete_rule))
         .route("/api/v1/feeds/update", post(post_feeds_update))
         .route("/api/v1/feeds/bundle", post(post_feed_bundle))
+        .route(
+            "/api/v1/rollback/snapshots",
+            get(get_snapshots).post(post_snapshot),
+        )
+        .route("/api/v1/rollback/restore", post(post_rollback_restore))
         .with_state(state)
         .layer(middleware)
 }
@@ -619,6 +649,62 @@ async fn get_processes(
 ) -> Json<Vec<ProcessNode>> {
     let snapshot = state.process_cache.read().await.snapshot(query.limit);
     Json(snapshot)
+}
+
+async fn get_snapshots(
+    State(state): State<ServiceState>,
+) -> Result<Json<Vec<SnapshotRecord>>, ServiceError> {
+    let btrfs = Arc::clone(&state.btrfs);
+    let snaps = tokio::task::spawn_blocking(move || btrfs.list_snapshots())
+        .await
+        .map_err(|e| ServiceError::Internal(e.to_string()))?
+        .map_err(ServiceError::Internal)?;
+    Ok(Json(snaps))
+}
+
+async fn post_snapshot(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+    Json(payload): Json<CreateSnapshotRequest>,
+) -> Result<Json<SnapshotRecord>, ServiceError> {
+    state.authorize(PolkitAction::ManageRollback, creds).await?;
+    let btrfs = Arc::clone(&state.btrfs);
+    let record = tokio::task::spawn_blocking(move || btrfs.create_snapshot(payload.reason))
+        .await
+        .map_err(|e| ServiceError::Internal(e.to_string()))?
+        .map_err(ServiceError::BadRequest)?;
+    Ok(Json(record))
+}
+
+async fn post_rollback_restore(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+    Json(payload): Json<RollbackRestoreRequest>,
+) -> Result<Json<RollbackRestoreResponse>, ServiceError> {
+    state.authorize(PolkitAction::ManageRollback, creds).await?;
+    let btrfs = Arc::clone(&state.btrfs);
+    let snapshot_id = payload.snapshot_id.clone();
+    let target_path = PathBuf::from(&payload.target_path);
+    let res = tokio::task::spawn_blocking(move || btrfs.restore_file(&snapshot_id, &target_path))
+        .await
+        .map_err(|e| ServiceError::Internal(e.to_string()))?
+        .map_err(ServiceError::BadRequest)?;
+
+    let event = SecurityEvent {
+        id: Uuid::new_v4(),
+        kind: EventKind::FileRestored,
+        severity: AlertSeverity::Medium,
+        summary: format!(
+            "Rolled back `{}` from Btrfs snapshot `{}`",
+            res.restored_path, res.snapshot_id
+        ),
+        target: res.restored_path.clone(),
+        rule_name: Some("btrfs_rollback".to_owned()),
+        occurred_at: Timestamp::now(),
+        process: None,
+    };
+    let _ = state.store.insert_event(&event);
+    Ok(Json(res))
 }
 
 async fn get_quarantine(
@@ -1189,6 +1275,8 @@ mod tests {
             enable_process_monitor: false,
             enable_ransomware_guard: false,
             canary_dirs: Vec::new(),
+            snapshot_source: PathBuf::from("/tmp"),
+            max_snapshots: 24,
             enable_online_feeds: false,
             feed_public_key: None,
             api_url: None,

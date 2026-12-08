@@ -8,7 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use eep_client::{ClientError, LocalServiceClient};
 use eep_core::{
     CreateRuleRequest, DEFAULT_LOCAL_SOCKET_PATH, FeedStats, PolicyRule, QuarantineEntry,
-    RuleAction, RuleKind, ScanReport, SecurityEvent, ServiceStatus,
+    RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, SecurityEvent, ServiceStatus,
+    SnapshotRecord,
 };
 use uuid::Uuid;
 
@@ -104,6 +105,32 @@ pub enum Command {
     Isolate,
     /// Disable host network isolation and return to protected mode.
     Unisolate,
+    /// Manage Btrfs rollback snapshots and file recovery.
+    Rollback {
+        /// Rollback action to perform.
+        #[command(subcommand)]
+        action: RollbackCommand,
+    },
+}
+
+/// Btrfs snapshot rollback subcommands.
+#[derive(Debug, Subcommand)]
+pub enum RollbackCommand {
+    /// List available read-only Btrfs snapshots.
+    List,
+    /// Create a new read-only Btrfs snapshot now.
+    Create {
+        /// Optional reason for creating the snapshot.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Restore a file from a read-only Btrfs snapshot.
+    Restore {
+        /// Snapshot identifier (from `eep-cli rollback list`).
+        snapshot: String,
+        /// Path of the file to restore.
+        path: PathBuf,
+    },
 }
 
 /// Quarantine management subcommands.
@@ -255,6 +282,38 @@ fn format_events(events: &[SecurityEvent], as_json: bool) -> Result<String, serd
         }
     }
     Ok(out.trim_end().to_owned())
+}
+
+fn format_snapshots(snaps: &[SnapshotRecord], as_json: bool) -> Result<String, serde_json::Error> {
+    if as_json {
+        return serde_json::to_string_pretty(snaps);
+    }
+    if snaps.is_empty() {
+        return Ok("No Btrfs rollback snapshots available.".to_owned());
+    }
+    let mut out = String::new();
+    for s in snaps {
+        let reason = s.reason.as_deref().unwrap_or("-");
+        let _ = writeln!(
+            out,
+            "{} | {} | {} | reason={reason}",
+            s.id, s.created_at, s.snapshot_path
+        );
+    }
+    Ok(out.trim_end().to_owned())
+}
+
+fn format_rollback_restore(
+    res: &RollbackRestoreResponse,
+    as_json: bool,
+) -> Result<String, serde_json::Error> {
+    if as_json {
+        return serde_json::to_string_pretty(res);
+    }
+    Ok(format!(
+        "Restored {} ({} bytes) from snapshot {}",
+        res.restored_path, res.bytes_restored, res.snapshot_id
+    ))
 }
 
 fn format_quarantine(
@@ -418,9 +477,36 @@ pub async fn execute(cli: &Cli) -> Result<String, ClientError> {
         }
         Command::Isolate => format_status(&client.set_isolation(true).await?, cli.json),
         Command::Unisolate => format_status(&client.set_isolation(false).await?, cli.json),
+        Command::Rollback { action } => execute_rollback(&client, action, cli.json).await?,
     };
 
     Ok(formatted.unwrap_or_else(|err| format!("format error: {err}")))
+}
+
+async fn execute_rollback(
+    client: &LocalServiceClient,
+    action: &RollbackCommand,
+    as_json: bool,
+) -> Result<Result<String, serde_json::Error>, ClientError> {
+    match action {
+        RollbackCommand::List => Ok(format_snapshots(&client.list_snapshots().await?, as_json)),
+        RollbackCommand::Create { reason } => {
+            let rec = client.create_snapshot(reason.clone()).await?;
+            if as_json {
+                Ok(serde_json::to_string_pretty(&rec))
+            } else {
+                Ok(Ok(format!(
+                    "Created snapshot {} at {}",
+                    rec.id, rec.snapshot_path
+                )))
+            }
+        }
+        RollbackCommand::Restore { snapshot, path } => {
+            let target = path.display().to_string();
+            let res = client.restore_from_snapshot(snapshot, &target).await?;
+            Ok(format_rollback_restore(&res, as_json))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -484,6 +570,7 @@ mod tests {
                 download_watcher_active: true,
                 process_monitor_active: true,
                 ransomware_guard_active: true,
+                btrfs_rollback_available: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {
