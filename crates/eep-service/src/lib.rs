@@ -18,7 +18,7 @@ pub mod store;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
@@ -221,6 +221,7 @@ pub struct ServiceState {
     threats: Arc<RwLock<ThreatIndex>>,
     yara_rules: Arc<YaraRuleSet>,
     policy_generation: Arc<AtomicU64>,
+    fanotify_active: Arc<AtomicBool>,
     nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
     auth: AuthPolicy,
     feed_store: Option<FeedStore>,
@@ -354,6 +355,7 @@ impl ServiceState {
             threats: Arc::new(RwLock::new(threats)),
             yara_rules,
             policy_generation: Arc::new(AtomicU64::new(1)),
+            fanotify_active: Arc::new(AtomicBool::new(false)),
             nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             auth,
             feed_store,
@@ -389,13 +391,16 @@ impl ServiceState {
             .list_quarantine()
             .map_or(0, |entries| entries.len());
 
+        let mut engine_health = guard.engine_health.clone();
+        engine_health.fanotify_active = self.fanotify_active.load(Ordering::Relaxed);
+
         ServiceStatus {
             endpoint_id: guard.endpoint_id,
             hostname: guard.hostname.clone(),
             os: guard.os.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             protection_status: guard.protection_status,
-            engine_health: guard.engine_health.clone(),
+            engine_health,
             feed_stats,
             quarantined_count,
             api_connected: guard.api_connected,
@@ -1124,7 +1129,7 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
     }
 
     // 4b-d. Start runtime behavioral detection engines if enabled.
-    let fanotify_handle = start_fanotify_guard(&config, &state).await;
+    let fanotify_handle = start_fanotify_guard(&config, &state);
     let proc_monitor_handle = start_process_monitor(&config, &state).await;
     start_ransomware_guard(&config, &state, &shutdown_rx, &mut bg_tasks).await;
     start_persistence_auditor(&config, &state, &shutdown_rx, &mut bg_tasks).await;
@@ -1170,7 +1175,7 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-async fn start_fanotify_guard(
+fn start_fanotify_guard(
     config: &ServiceConfig,
     state: &ServiceState,
 ) -> Option<scanner::fanotify::FanotifyHandle> {
@@ -1198,13 +1203,10 @@ async fn start_fanotify_guard(
         Arc::clone(&state.yara_rules),
         state.store.clone(),
         Arc::clone(&state.policy_generation),
+        &state.fanotify_active,
         tokio::runtime::Handle::current(),
     ) {
-        Ok(handle) => {
-            let mut guard = state.inner.write().await;
-            guard.engine_health.fanotify_active = true;
-            Some(handle)
-        }
+        Ok(handle) => Some(handle),
         Err(err) => {
             warn!(error = %err, "fanotify unavailable; falling back gracefully to inotify");
             None

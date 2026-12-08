@@ -66,6 +66,7 @@ pub fn scan_reader_with_yara<R: Read>(
 ) -> std::io::Result<ScanReport> {
     let mut hasher = Sha256::new();
     let mut prefix = Vec::with_capacity(usize::try_from(file_size.min(65_536)).unwrap_or(65_536));
+    let mut archive_buf: Option<Vec<u8>> = None;
     let mut buf = vec![0u8; 65_536];
 
     loop {
@@ -73,10 +74,24 @@ pub fn scan_reader_with_yara<R: Read>(
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        let chunk = &buf[..n];
+        hasher.update(chunk);
         if prefix.len() < MAX_PATTERN_INSPECT_BYTES {
             let remaining = MAX_PATTERN_INSPECT_BYTES - prefix.len();
-            prefix.extend_from_slice(&buf[..n.min(remaining)]);
+            prefix.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+        if archive_buf.is_none()
+            && file_size <= MAX_ARCHIVE_FILE_BYTES
+            && is_supported_archive(&prefix)
+        {
+            archive_buf = Some(prefix.clone());
+        } else if let Some(ref mut archive) = archive_buf
+            && u64::try_from(archive.len()).unwrap_or(u64::MAX) <= MAX_ARCHIVE_FILE_BYTES
+        {
+            let cap_remaining =
+                usize::try_from((MAX_ARCHIVE_FILE_BYTES + 1).saturating_sub(archive.len() as u64))
+                    .unwrap_or(0);
+            archive.extend_from_slice(&chunk[..n.min(cap_remaining)]);
         }
     }
 
@@ -133,18 +148,9 @@ pub fn scan_reader_with_yara<R: Read>(
         return Ok(malicious_report(path_str, sha256, file_size, rule_name));
     }
 
-    if is_supported_archive(&prefix)
-        && file_size <= MAX_ARCHIVE_FILE_BYTES
-        && u64::try_from(prefix.len()).is_ok_and(|len| len == file_size)
-        && let Some(rule_name) = scan_archive_bytes(&prefix, threats, yara)
-    {
-        return Ok(malicious_report(path_str, sha256, file_size, rule_name));
-    }
-
-    if is_supported_archive(&prefix)
-        && file_size <= MAX_ARCHIVE_FILE_BYTES
-        && u64::try_from(prefix.len()).is_ok_and(|len| len < file_size)
-        && let Some(rule_name) = scan_archive_file(path, threats, yara)?
+    if let Some(archive_bytes) = archive_buf
+        && u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX) <= MAX_ARCHIVE_FILE_BYTES
+        && let Some(rule_name) = scan_archive_bytes(&archive_bytes, threats, yara)
     {
         return Ok(malicious_report(path_str, sha256, file_size, rule_name));
     }
@@ -203,32 +209,23 @@ fn scan_archive_bytes(
     }
 }
 
-fn scan_archive_file(
-    path: &Path,
-    threats: &ThreatIndex,
-    yara: &YaraRuleSet,
-) -> std::io::Result<Option<String>> {
-    let mut archive_bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_ARCHIVE_FILE_BYTES + 1)
-        .read_to_end(&mut archive_bytes)?;
-    if u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX) > MAX_ARCHIVE_FILE_BYTES {
-        return Ok(None);
-    }
-    Ok(scan_archive_bytes(&archive_bytes, threats, yara))
-}
-
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Returns `true` if `path` has a document/image extension that should never execute an ELF binary.
+#[must_use]
+pub fn has_non_exec_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| NON_EXEC_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 fn is_masqueraded_elf(path: &Path, prefix: &[u8]) -> bool {
     if prefix.len() < 4 || &prefix[..4] != b"\x7fELF" {
         return false;
     }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| NON_EXEC_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+    has_non_exec_extension(path)
 }
 
 #[cfg(test)]
