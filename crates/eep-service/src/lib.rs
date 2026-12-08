@@ -21,7 +21,6 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
 use clap::Parser;
 use eep_client::ApiClient;
 use eep_core::{
@@ -31,6 +30,7 @@ use eep_core::{
     RestoreRequest, RuleAction, RuleKind, ScanReport, ScanRequest, ScanVerdict, SecurityEvent,
     ServiceStatus,
 };
+use jiff::Timestamp;
 use serde::Deserialize;
 use tokio::sync::{RwLock, watch};
 use tower::ServiceBuilder;
@@ -165,7 +165,7 @@ struct InnerState {
     protection_status: ProtectionStatus,
     engine_health: EngineHealth,
     api_connected: bool,
-    last_sync_at: Option<DateTime<Utc>>,
+    last_sync_at: Option<Timestamp>,
 }
 
 impl ServiceState {
@@ -306,7 +306,7 @@ impl ServiceState {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 protection_status: guard.protection_status,
                 active_alert_count: 0,
-                reported_at: Utc::now(),
+                reported_at: Timestamp::now(),
             }
         };
 
@@ -314,7 +314,7 @@ impl ServiceState {
             Ok(_record) => {
                 let mut guard = self.inner.write().await;
                 guard.api_connected = true;
-                guard.last_sync_at = Some(Utc::now());
+                guard.last_sync_at = Some(Timestamp::now());
             }
             Err(err) => {
                 let mut guard = self.inner.write().await;
@@ -448,7 +448,7 @@ async fn post_restore(
             value: existing.sha256.clone(),
             action: RuleAction::Allow,
             reason: Some(format!("Restored from quarantine ({id})")),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         state
             .store
@@ -543,7 +543,7 @@ async fn post_rule(
         value: normalized,
         action: req.action,
         reason: req.reason,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
     };
     state
         .store
@@ -592,7 +592,7 @@ async fn post_feeds_update(
         ),
         target: "threat_feeds".to_owned(),
         rule_name: None,
-        occurred_at: Utc::now(),
+        occurred_at: Timestamp::now(),
     };
     let _ = state.store.insert_event(&event);
     Ok(Json(feed_stats))

@@ -12,13 +12,12 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
-chrono.workspace = true
 clap.workspace = true
 eep-client.workspace = true
 eep-core.workspace = true
 hex.workspace = true
-hickory-proto.workspace = true
 ipnet.workspace = true
+jiff.workspace = true
 notify.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

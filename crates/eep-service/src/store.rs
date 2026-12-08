@@ -3,10 +3,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc};
 use eep_core::{
     AlertSeverity, EventKind, PolicyRule, QuarantineEntry, RuleAction, RuleKind, SecurityEvent,
 };
+use jiff::Timestamp;
 use rusqlite::{Connection, params};
 use thiserror::Error;
 use uuid::Uuid;
@@ -125,7 +125,7 @@ impl Store {
                 event.summary,
                 event.target,
                 event.rule_name,
-                event.occurred_at.to_rfc3339(),
+                event.occurred_at.to_string(),
             ],
         )?;
         Ok(())
@@ -167,9 +167,9 @@ impl Store {
                 .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
             let severity: AlertSeverity = serde_json::from_str(&sev_str)
                 .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
-            let occurred_at = DateTime::parse_from_rfc3339(&ts_str)
-                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?
-                .with_timezone(&Utc);
+            let occurred_at: Timestamp = ts_str
+                .parse()
+                .map_err(|e: jiff::Error| StoreError::CorruptRecord(e.to_string()))?;
             out.push(SecurityEvent {
                 id,
                 kind,
@@ -201,7 +201,7 @@ impl Store {
                 entry.sha256,
                 entry.rule_name,
                 size_i64,
-                entry.quarantined_at.to_rfc3339(),
+                entry.quarantined_at.to_string(),
             ],
         )?;
         Ok(())
@@ -244,9 +244,9 @@ impl Store {
                 row?;
             let id =
                 Uuid::parse_str(&id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
-            let quarantined_at = DateTime::parse_from_rfc3339(&ts_str)
-                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?
-                .with_timezone(&Utc);
+            let quarantined_at: Timestamp = ts_str
+                .parse()
+                .map_err(|e: jiff::Error| StoreError::CorruptRecord(e.to_string()))?;
             out.push(QuarantineEntry {
                 id,
                 original_path,
@@ -304,7 +304,7 @@ impl Store {
                 rule.value,
                 action,
                 rule.reason,
-                rule.created_at.to_rfc3339(),
+                rule.created_at.to_string(),
             ],
         )?;
         Ok(())
@@ -341,9 +341,9 @@ impl Store {
                 .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
             let action: RuleAction = serde_json::from_str(&action_str)
                 .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
-            let created_at = DateTime::parse_from_rfc3339(&ts_str)
-                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?
-                .with_timezone(&Utc);
+            let created_at: Timestamp = ts_str
+                .parse()
+                .map_err(|e: jiff::Error| StoreError::CorruptRecord(e.to_string()))?;
             out.push(PolicyRule {
                 id,
                 kind,
@@ -383,7 +383,7 @@ mod tests {
             summary: "Blocked malicious domain".to_owned(),
             target: "malware.test.invalid".to_owned(),
             rule_name: Some("baseline_feed".to_owned()),
-            occurred_at: Utc::now(),
+            occurred_at: Timestamp::now(),
         };
         store.insert_event(&event).expect("insert event");
         let events = store.list_events(10).expect("list events");
@@ -396,7 +396,7 @@ mod tests {
             value: "bad.example".to_owned(),
             action: RuleAction::Block,
             reason: Some("test".to_owned()),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         store.insert_rule(&rule).expect("insert rule");
         assert_eq!(store.list_rules().expect("list rules").len(), 1);

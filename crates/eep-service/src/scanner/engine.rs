@@ -117,8 +117,8 @@ fn is_masqueraded_elf(path: &Path, prefix: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use eep_core::{PolicyRule, RuleAction, RuleKind};
+    use jiff::Timestamp;
     use tempfile::tempdir;
     use uuid::Uuid;
 
@@ -163,7 +163,7 @@ mod tests {
             value: report.sha256,
             action: RuleAction::Allow,
             reason: Some("false positive".to_owned()),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         threats.apply_custom_rules(&[allow]);
 

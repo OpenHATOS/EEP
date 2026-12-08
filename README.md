@@ -59,3 +59,12 @@ NUXT_PUBLIC_API_BASE=http://localhost:8080 just web-generate
 ```bash
 just helm-check
 ```
+
+## MSRV Policy
+
+The Minimum Supported Rust Version (MSRV) is **1.96** (Edition 2024, N-4 policy) and is enforced in CI. MSRV bumps are made in dedicated `chore: bump MSRV` pull requests.
+
+## Licensing
+
+* **Client, local service, CLI, GUI, and shared library crates** (`eep-core`, `eep-client`, `eep-service`, `eep-cli`, `eep-gui`): Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
+* **Web API and Web UI** (`crates/eep-api`, `web/`, `deploy/docker/`, `deploy/helm/`): Licensed under [AGPL-3.0-only](LICENSE-AGPL-3.0).

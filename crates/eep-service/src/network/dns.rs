@@ -1,13 +1,15 @@
 //! Lightweight local UDP DNS filter/sinkhole with optional `systemd-resolved` integration.
+//!
+//! Uses a minimal, bounds-checked RFC 1035 parser for DNS question headers and `NXDOMAIN` replies
+//! so the service carries no heavy third-party DNS protocol dependencies.
 
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use eep_core::{AlertSeverity, EventKind, SecurityEvent};
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use jiff::Timestamp;
 use tokio::net::UdpSocket;
 use tokio::process::Command;
 use tokio::sync::{RwLock, watch};
@@ -21,9 +23,99 @@ use crate::store::Store;
 pub const RESOLVED_DROPIN_PATH: &str = "/etc/systemd/resolved.conf.d/99-eep.conf";
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_HEADER_LEN: usize = 12;
 
-/// Installs the `systemd-resolved` drop-in pointing system DNS queries to `dns_listen_ip`
-/// and reloads `systemd-resolved`.
+/// Parsed first question of an RFC 1035 DNS query packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDnsQuery {
+    /// Transaction ID from the DNS header.
+    pub id: u16,
+    /// Normalized lowercase FQDN without trailing dot.
+    pub qname: String,
+    /// Byte offset immediately after the first question section (QNAME + QTYPE + QCLASS).
+    pub question_end: usize,
+}
+
+/// Parses the first question QNAME from a raw RFC 1035 DNS UDP packet without panicking.
+///
+/// Returns `None` if the packet is truncated, malformed, not a standard query, or contains
+/// invalid label lengths or compression pointers in the first question.
+#[must_use]
+pub fn parse_dns_query(packet: &[u8]) -> Option<ParsedDnsQuery> {
+    if packet.len() < DNS_HEADER_LEN {
+        return None;
+    }
+    let id = u16::from_be_bytes([packet[0], packet[1]]);
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+
+    // QR bit (0x8000) must be 0 (query) and QDCOUNT must be >= 1.
+    if (flags & 0x8000) != 0 || qdcount == 0 {
+        return None;
+    }
+
+    let mut pos = DNS_HEADER_LEN;
+    let mut labels = Vec::new();
+    let mut total_len: usize = 0;
+
+    loop {
+        let &len_byte = packet.get(pos)?;
+        pos += 1;
+
+        if len_byte == 0 {
+            break;
+        }
+        // Reject compression pointers / reserved label types (> 63 bytes) in the first question.
+        if (len_byte & 0xC0) != 0 || len_byte > 63 {
+            return None;
+        }
+        let label_len = usize::from(len_byte);
+        let end = pos.checked_add(label_len)?;
+        let label_bytes = packet.get(pos..end)?;
+        let label = std::str::from_utf8(label_bytes).ok()?;
+
+        total_len = total_len.checked_add(label_len + 1)?;
+        if total_len > 255 {
+            return None;
+        }
+        labels.push(label.to_ascii_lowercase());
+        pos = end;
+    }
+
+    // QTYPE (2 bytes) + QCLASS (2 bytes) must be present after QNAME.
+    let question_end = pos.checked_add(4)?;
+    if question_end > packet.len() || labels.is_empty() {
+        return None;
+    }
+
+    Some(ParsedDnsQuery {
+        id,
+        qname: labels.join("."),
+        question_end,
+    })
+}
+
+/// Builds an RFC 1035 `NXDOMAIN` DNS response echoing the original first question.
+#[must_use]
+pub fn build_nxdomain_reply(packet: &[u8], parsed: &ParsedDnsQuery) -> Option<Vec<u8>> {
+    let question_slice = packet.get(DNS_HEADER_LEN..parsed.question_end)?;
+    let orig_flags = u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]);
+    // Set QR=1 (response), preserve RD (0x0100), set RA=1 (0x0080), set RCODE=3 (NXDOMAIN).
+    let resp_flags: u16 = 0x8083 | (orig_flags & 0x0100);
+
+    let mut reply = Vec::with_capacity(DNS_HEADER_LEN + question_slice.len());
+    reply.extend_from_slice(&parsed.id.to_be_bytes());
+    reply.extend_from_slice(&resp_flags.to_be_bytes());
+    reply.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    reply.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    reply.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    reply.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    reply.extend_from_slice(question_slice);
+    Some(reply)
+}
+
+/// Installs the `systemd-resolved` drop-in pointing system DNS queries to `dns_listen`
+/// and routes non-loopback links through the global EEP DNS filter.
 ///
 /// # Errors
 ///
@@ -50,7 +142,6 @@ pub async fn configure_systemd_resolved(dns_listen: SocketAddr) -> std::io::Resu
             "systemctl restart systemd-resolved failed",
         ));
     }
-    // Route all non-loopback links through the global EEP DNS filter so DHCP DNS does not bypass it.
     for iface in list_non_loopback_interfaces() {
         let _ = Command::new("resolvectl")
             .args(["default-route", &iface, "false"])
@@ -61,7 +152,7 @@ pub async fn configure_systemd_resolved(dns_listen: SocketAddr) -> std::io::Resu
     Ok(())
 }
 
-/// Removes the managed `systemd-resolved` drop-in and reloads `systemd-resolved`.
+/// Removes the managed `systemd-resolved` drop-in and restores link default routes.
 pub async fn teardown_systemd_resolved() {
     let dropin = Path::new(RESOLVED_DROPIN_PATH);
     if dropin.exists() {
@@ -90,22 +181,6 @@ fn list_non_loopback_interfaces() -> Vec<String> {
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|name| name != "lo")
         .collect()
-}
-
-/// Builds an `NXDOMAIN` DNS response for a blocked query packet.
-#[must_use]
-pub fn build_nxdomain_reply(query: &Message) -> Option<Vec<u8>> {
-    let mut reply = Message::new();
-    reply.set_id(query.id());
-    reply.set_message_type(MessageType::Response);
-    reply.set_op_code(query.op_code());
-    reply.set_recursion_desired(query.recursion_desired());
-    reply.set_recursion_available(true);
-    reply.set_response_code(ResponseCode::NXDomain);
-    for q in query.queries() {
-        reply.add_query(q.clone());
-    }
-    reply.to_vec().ok()
 }
 
 /// Starts the local UDP DNS filter loop until `shutdown_rx` signals termination.
@@ -172,28 +247,25 @@ async fn handle_dns_packet(
     threats: &Arc<RwLock<ThreatIndex>>,
     store: &Store,
 ) {
-    if let Ok(query) = Message::from_vec(packet)
-        && let Some(first_q) = query.queries().first()
-    {
-        let fqdn = first_q.name().to_utf8();
+    if let Some(parsed) = parse_dns_query(packet) {
         let matched = {
             let guard = threats.read().await;
-            guard.match_blocked_fqdn(&fqdn)
+            guard.match_blocked_fqdn(&parsed.qname)
         };
 
         if let Some(source) = matched {
-            debug!(fqdn = %fqdn, source = %source, "sinkholing blocked DNS query");
-            if let Some(reply) = build_nxdomain_reply(&query) {
+            debug!(fqdn = %parsed.qname, source = %source, "sinkholing blocked DNS query");
+            if let Some(reply) = build_nxdomain_reply(packet, &parsed) {
                 let _ = socket.send_to(&reply, peer).await;
             }
             let event = SecurityEvent {
                 id: Uuid::new_v4(),
                 kind: EventKind::NetworkFqdnBlocked,
                 severity: AlertSeverity::High,
-                summary: format!("Blocked DNS query for malicious domain `{fqdn}`"),
-                target: fqdn.trim_end_matches('.').to_owned(),
+                summary: format!("Blocked DNS query for malicious domain `{}`", parsed.qname),
+                target: parsed.qname,
                 rule_name: Some(source),
-                occurred_at: Utc::now(),
+                occurred_at: Timestamp::now(),
             };
             let _ = store.insert_event(&event);
             return;
@@ -222,12 +294,36 @@ async fn handle_dns_packet(
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
-    use hickory_proto::op::Query;
-    use hickory_proto::rr::{Name, RecordType};
-
     use super::*;
+
+    fn encode_test_query(id: u16, domain: &str) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&id.to_be_bytes());
+        pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // Standard query, RD=1
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        for label in domain.split('.') {
+            pkt.push(u8::try_from(label.len()).expect("short label"));
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0); // root label
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+        pkt
+    }
+
+    #[test]
+    fn hostile_and_truncated_dns_packets_return_none_without_panicking() {
+        assert!(parse_dns_query(&[]).is_none());
+        assert!(parse_dns_query(&[0u8; 11]).is_none());
+        assert!(parse_dns_query(&[0u8; 12]).is_none());
+        // Compression pointer loop in question
+        let mut loop_pkt = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        loop_pkt.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        assert!(parse_dns_query(&loop_pkt).is_none());
+    }
 
     #[tokio::test]
     async fn blocks_malicious_fqdn_with_nxdomain_and_logs_event() {
@@ -252,18 +348,9 @@ mod tests {
             .await;
         });
 
-        // Give the background task a brief moment to bind.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let mut query = Message::new();
-        query.set_id(0x1234);
-        query.set_recursion_desired(true);
-        query.add_query(Query::query(
-            Name::from_str("malware.eep.example.").expect("valid name"),
-            RecordType::A,
-        ));
-        let wire = query.to_vec().expect("encode query");
-
+        let wire = encode_test_query(0x1234, "malware.eep.example");
         let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
         client
             .send_to(&wire, listen_addr)
@@ -276,9 +363,12 @@ mod tests {
             .expect("dns reply timeout")
             .expect("recv reply");
 
-        let reply = Message::from_vec(&buf[..n]).expect("decode reply");
-        assert_eq!(reply.id(), 0x1234);
-        assert_eq!(reply.response_code(), ResponseCode::NXDomain);
+        assert!(n >= DNS_HEADER_LEN);
+        assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), 0x1234);
+        // RCODE = 3 (NXDOMAIN), QR = 1
+        let flags = u16::from_be_bytes([buf[2], buf[3]]);
+        assert_eq!(flags & 0x8000, 0x8000);
+        assert_eq!(flags & 0x000F, 3);
 
         let events = store.list_events(10).expect("list events");
         assert_eq!(events.len(), 1);

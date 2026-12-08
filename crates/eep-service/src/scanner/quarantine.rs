@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use eep_core::{AlertSeverity, EventKind, QuarantineEntry, ScanReport, SecurityEvent};
+use jiff::Timestamp;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -55,7 +55,7 @@ pub fn quarantine_file(
         sha256: report.sha256.clone(),
         rule_name: rule_name.clone(),
         file_size: report.file_size,
-        quarantined_at: Utc::now(),
+        quarantined_at: Timestamp::now(),
     };
 
     store.insert_quarantine(&entry)?;
@@ -67,7 +67,7 @@ pub fn quarantine_file(
         summary: format!("Quarantined malicious file `{}` ({rule_name})", report.path),
         target: report.path.clone(),
         rule_name: Some(rule_name),
-        occurred_at: Utc::now(),
+        occurred_at: Timestamp::now(),
     };
     let _ = store.insert_event(&event);
 
@@ -100,7 +100,7 @@ pub fn restore_entry(id: Uuid, store: &Store) -> Result<QuarantineEntry, Quarant
         summary: format!("Restored quarantined file to `{}`", entry.original_path),
         target: entry.original_path.clone(),
         rule_name: Some(entry.rule_name.clone()),
-        occurred_at: Utc::now(),
+        occurred_at: Timestamp::now(),
     };
     let _ = store.insert_event(&event);
 

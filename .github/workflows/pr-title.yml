@@ -1,0 +1,22 @@
+name: PR Title
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  conventional-title:
+    name: Conventional Commit PR Title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [[ ! "$TITLE" =~ ^(feat|fix|docs|chore|ci|refactor|test)(\([A-Za-z0-9._/-]+\))?!?:[[:space:]][^[:space:]].*$ ]]; then
+            echo "ERROR: PR title must follow Conventional Commits (e.g. 'feat(service): add DNS filter')." >&2
+            echo "Got: $TITLE" >&2
+            exit 1
+          fi

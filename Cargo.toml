@@ -12,8 +12,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
-license = "MIT"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/OpenHATOS/EEP"
 
 [workspace.lints.rust]
@@ -29,19 +29,18 @@ todo = "warn"
 undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
-eep-core = { path = "crates/eep-core" }
-eep-client = { path = "crates/eep-client" }
+eep-core = { version = "0.1.0", path = "crates/eep-core" }
+eep-client = { version = "0.1.0", path = "crates/eep-client" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 hex = "0.4"
-hickory-proto = "0.24"
 iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio"] }
 ipnet = { version = "2.11", features = ["serde"] }
+jiff = { version = "0.2", features = ["serde"] }
 notify = { version = "7.0", default-features = false, features = ["macos_kqueue"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

@@ -1,0 +1,8 @@
+[workspace]
+changelog_update = true
+dependencies_update = false
+git_release_enable = true
+pr_draft = false
+publish = true
+semver_check = true
+release_commits = "^(feat|fix|.*!)"

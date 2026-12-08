@@ -1,0 +1,13 @@
+# Security-sensitive and supply-chain paths require maintainer review.
+/.github/workflows/                 @OpenHATOS/maintainers
+/.github/dependabot.yml             @OpenHATOS/maintainers
+/.github/CODEOWNERS                 @OpenHATOS/maintainers
+/deny.toml                          @OpenHATOS/maintainers
+/supply-chain/                      @OpenHATOS/maintainers
+/bessemer.toml                      @OpenHATOS/maintainers
+/SECURITY.md                        @OpenHATOS/maintainers
+/Cargo.toml                         @OpenHATOS/maintainers
+/Cargo.lock                         @OpenHATOS/maintainers
+/crates/eep-service/src/network/    @OpenHATOS/maintainers
+/crates/eep-service/src/scanner/    @OpenHATOS/maintainers
+/deploy/                            @OpenHATOS/maintainers

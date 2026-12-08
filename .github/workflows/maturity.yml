@@ -1,0 +1,37 @@
+name: Maturity
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  bessemer:
+    name: Bessemer Maturity Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - name: Install bessemer
+        run: cargo install bessemer --locked
+      - name: Run bessemer maturity check
+        run: bessemer --format sarif -o bessemer.sarif -o bessemer.md
+      - uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
+        if: always() && github.event_name != 'merge_group'
+        with:
+          sarif_file: bessemer.sarif
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bessemer-report
+          path: bessemer.md

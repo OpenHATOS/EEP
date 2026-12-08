@@ -13,12 +13,12 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
 use clap::Parser;
 use eep_core::{
     DEFAULT_API_ADDR, EndpointHeartbeat, EndpointRecord, FleetStatus, ProblemDetails,
     ProtectionStatus,
 };
+use jiff::Timestamp;
 use tokio::sync::RwLock;
 use tower::ServiceBuilder;
 use tower_http::compression::CompressionLayer;
@@ -62,7 +62,7 @@ impl AppState {
             version: hb.version,
             protection_status: hb.protection_status,
             active_alert_count: hb.active_alert_count,
-            last_seen_at: Utc::now(),
+            last_seen_at: Timestamp::now(),
         };
 
         let mut guard = self.endpoints.write().await;
@@ -104,7 +104,7 @@ impl AppState {
             protected_endpoints,
             isolated_endpoints,
             total_active_alerts,
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
         }
     }
 }
@@ -262,7 +262,7 @@ mod tests {
             version: "0.1.0".to_owned(),
             protection_status: ProtectionStatus::Protected,
             active_alert_count: 1,
-            reported_at: Utc::now(),
+            reported_at: Timestamp::now(),
         };
 
         let payload = serde_json::to_string(&heartbeat).expect("serialize heartbeat");
@@ -317,5 +317,49 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("application/problem+json")
         );
+    }
+
+    #[tokio::test]
+    async fn hostile_and_malformed_requests_return_4xx_without_panicking() {
+        let app = build_router(AppState::default(), "http://localhost:3000");
+
+        let bad_json = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/endpoints/heartbeat")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{truncated"))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call router");
+        assert!(bad_json.status().is_client_error());
+
+        let bad_uuid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/endpoints/not-a-uuid")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call router");
+        assert!(bad_uuid.status().is_client_error());
+
+        let oversized = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/endpoints/heartbeat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(vec![b'a'; 3 * 1024 * 1024]))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call router");
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

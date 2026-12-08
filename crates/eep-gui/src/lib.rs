@@ -333,10 +333,7 @@ impl AppModel {
         for ev in &self.events {
             list = list.push(text(format!(
                 "[{}] {:?} — {} ({})",
-                ev.occurred_at.format("%H:%M:%S"),
-                ev.kind,
-                ev.summary,
-                ev.target
+                ev.occurred_at, ev.kind, ev.summary, ev.target
             )));
         }
         scrollable(list).height(Length::Fill).into()

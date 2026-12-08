@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use eep_core::{FeedStats, PolicyRule, RuleAction, RuleKind};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use jiff::Timestamp;
 use tracing::warn;
 use url::Url;
 
@@ -38,7 +38,7 @@ pub struct ThreatIndex {
     custom_block_hashes: HashSet<String>,
     custom_allow_hashes: HashSet<String>,
 
-    last_updated_at: Option<DateTime<Utc>>,
+    last_updated_at: Option<Timestamp>,
 }
 
 impl ThreatIndex {
@@ -74,7 +74,7 @@ impl ThreatIndex {
         self.feed_hashes
             .insert(EICAR_SHA256.to_owned(), "EICAR-Test-File".to_owned());
 
-        self.last_updated_at = Some(Utc::now());
+        self.last_updated_at = Some(Timestamp::now());
     }
 
     /// Rebuilds the custom rule overlay from persisted [`PolicyRule`] records.
@@ -191,7 +191,7 @@ impl ThreatIndex {
                 }
             }
         }
-        self.last_updated_at = Some(Utc::now());
+        self.last_updated_at = Some(Timestamp::now());
         added
     }
 
@@ -228,7 +228,7 @@ impl ThreatIndex {
                 }
             }
         }
-        self.last_updated_at = Some(Utc::now());
+        self.last_updated_at = Some(Timestamp::now());
         added
     }
 
@@ -261,7 +261,7 @@ impl ThreatIndex {
             warn!("failed to refresh URLhaus feed; keeping existing indicators");
         }
 
-        self.last_updated_at = Some(Utc::now());
+        self.last_updated_at = Some(Timestamp::now());
         self.stats()
     }
 
@@ -437,7 +437,7 @@ mod tests {
             value: "malware.eep.example".to_owned(),
             action: RuleAction::Allow,
             reason: Some("override".to_owned()),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         index.apply_custom_rules(&[allow]);
         assert!(index.match_blocked_fqdn("malware.eep.example").is_none());

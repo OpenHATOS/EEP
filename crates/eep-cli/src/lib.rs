@@ -224,11 +224,7 @@ fn format_events(events: &[SecurityEvent], as_json: bool) -> Result<String, serd
         let _ = writeln!(
             out,
             "[{}] {:?} {:?} — {} ({})",
-            ev.occurred_at.to_rfc3339(),
-            ev.severity,
-            ev.kind,
-            ev.summary,
-            ev.target
+            ev.occurred_at, ev.severity, ev.kind, ev.summary, ev.target
         );
     }
     Ok(out.trim_end().to_owned())

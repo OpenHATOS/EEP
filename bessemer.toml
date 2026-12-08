@@ -1,0 +1,5 @@
+target-level = 3
+fail-on = "error"
+
+[exempt]
+"cargo/license-dual" = "Intentional split licensing: client/shared crates (eep-core, eep-client, eep-service, eep-cli, eep-gui) are dual MIT OR Apache-2.0, while the server Web API (eep-api) is AGPL-3.0-only."

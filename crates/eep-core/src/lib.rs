@@ -1,6 +1,6 @@
 //! Shared domain models and protocol contracts for `OpenHATOS` Enterprise Endpoint Protection.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -72,7 +72,7 @@ pub struct FeedStats {
     /// Number of active malicious SHA-256 file hashes.
     pub blocked_hashes: usize,
     /// Timestamp of the most recent threat feed refresh.
-    pub last_updated_at: Option<DateTime<Utc>>,
+    pub last_updated_at: Option<Timestamp>,
 }
 
 /// Summary of an alert detected on an endpoint.
@@ -85,7 +85,7 @@ pub struct AlertSummary {
     /// Severity level.
     pub severity: AlertSeverity,
     /// Timestamp when the alert was recorded.
-    pub detected_at: DateTime<Utc>,
+    pub detected_at: Timestamp,
     /// Detection source (e.g., `dns_filter`, `nftables`, `download_scanner`).
     pub source: String,
 }
@@ -117,7 +117,7 @@ pub struct ServiceStatus {
     /// Configured upstream Web API base URL, if any.
     pub api_url: Option<String>,
     /// Timestamp of the last successful upstream heartbeat, if any.
-    pub last_sync_at: Option<DateTime<Utc>>,
+    pub last_sync_at: Option<Timestamp>,
     /// Active local alerts.
     pub active_alerts: Vec<AlertSummary>,
 }
@@ -160,7 +160,7 @@ pub struct PolicyRule {
     /// Optional human-readable justification.
     pub reason: Option<String>,
     /// Creation timestamp.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Request payload to create a new local policy rule.
@@ -210,7 +210,7 @@ pub struct SecurityEvent {
     /// Matching rule or feed name, if applicable.
     pub rule_name: Option<String>,
     /// Timestamp when the event occurred.
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
 }
 
 /// Metadata for a file stored inside the local quarantine vault.
@@ -229,7 +229,7 @@ pub struct QuarantineEntry {
     /// File size in bytes.
     pub file_size: u64,
     /// Timestamp when the file was quarantined.
-    pub quarantined_at: DateTime<Utc>,
+    pub quarantined_at: Timestamp,
 }
 
 /// Request payload to scan a file on demand via `eep-service`.
@@ -297,7 +297,7 @@ pub struct EndpointHeartbeat {
     /// Number of currently active local alerts.
     pub active_alert_count: usize,
     /// Timestamp when the heartbeat was generated.
-    pub reported_at: DateTime<Utc>,
+    pub reported_at: Timestamp,
 }
 
 /// Endpoint inventory record exposed by `eep-api` to the Nuxt web UI and operators.
@@ -316,7 +316,7 @@ pub struct EndpointRecord {
     /// Active alert count last reported.
     pub active_alert_count: usize,
     /// Timestamp when the API last received a heartbeat from this endpoint.
-    pub last_seen_at: DateTime<Utc>,
+    pub last_seen_at: Timestamp,
 }
 
 /// Fleet-level aggregate status returned by `eep-api`.
@@ -333,7 +333,7 @@ pub struct FleetStatus {
     /// Total active alerts across all reporting endpoints.
     pub total_active_alerts: usize,
     /// Server timestamp when the summary was computed.
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
 }
 
 /// Request payload to toggle local host isolation on `eep-service`.
@@ -392,7 +392,7 @@ mod tests {
                 blocked_ips: 100,
                 blocked_fqdns: 500,
                 blocked_hashes: 250,
-                last_updated_at: Some(Utc::now()),
+                last_updated_at: Some(Timestamp::now()),
             },
             quarantined_count: 1,
             api_connected: false,

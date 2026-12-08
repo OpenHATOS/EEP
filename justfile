@@ -14,19 +14,44 @@ fmt-check:
 
 # Run Clippy across all crates and targets
 clippy:
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 # Build documentation with warnings denied
 doc:
-    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 
 # Run unit and integration tests via cargo-nextest
 test:
-    cargo nextest run --workspace --all-features
-    cargo test --workspace --doc --all-features
+    cargo nextest run --workspace --locked
+    cargo nextest run --workspace --all-features --locked
+    cargo test --workspace --doc --all-features --locked
+
+# Check licenses, advisories, bans, and sources
+deny:
+    cargo deny check
+
+# Check Cargo.lock against RustSec advisories
+audit:
+    cargo audit
+
+# Verify supply-chain audit records
+vet:
+    cargo vet --locked
+
+# Lint GitHub Actions workflows for security issues
+zizmor:
+    zizmor .github/workflows
+
+# Scan repository for vulnerabilities and leaked secrets
+trivy:
+    trivy fs --scanners vuln,secret --exit-code 1 --skip-dirs target .
+
+# Check rusty-dev maturity level with bessemer
+maturity:
+    bessemer
 
 # Run the full local Rust CI gate
-ci: fmt-check clippy doc test
+ci: fmt-check clippy doc test deny audit vet zizmor maturity
 
 # Run the Web API locally
 run-api:
