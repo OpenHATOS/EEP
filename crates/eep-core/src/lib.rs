@@ -77,6 +77,9 @@ pub struct EngineHealth {
     /// Whether periodic Linux persistence auditing is active.
     #[serde(default)]
     pub persistence_auditor_active: bool,
+    /// Whether `fanotify` synchronous on-access execution blocking is active.
+    #[serde(default)]
+    pub fanotify_active: bool,
     /// Directories currently watched for downloaded files.
     pub watched_dirs: Vec<String>,
 }
@@ -221,6 +224,8 @@ pub enum EventKind {
     RansomwareEntropyBurst,
     /// A Linux persistence vector was added or modified.
     PersistenceChanged,
+    /// A malicious binary execution attempt was denied synchronously via `fanotify`.
+    ExecutionBlocked,
 }
 
 /// Metadata for a single process observed by the runtime telemetry monitor.
@@ -578,6 +583,7 @@ mod tests {
                 ransomware_guard_active: true,
                 btrfs_rollback_available: true,
                 persistence_auditor_active: true,
+                fanotify_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

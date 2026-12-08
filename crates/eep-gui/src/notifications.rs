@@ -61,6 +61,7 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
         EventKind::RansomwareCanaryTripped => ("Ransomware Canary Tripped", "dialog-error"),
         EventKind::RansomwareEntropyBurst => ("Ransomware Entropy Burst", "dialog-error"),
         EventKind::PersistenceChanged => ("Persistence Foothold Detected", "dialog-warning"),
+        EventKind::ExecutionBlocked => ("Malicious Execution Blocked", "dialog-error"),
     };
 
     let urgency = NotificationUrgency::from(event.severity);
@@ -109,6 +110,7 @@ const fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::RansomwareCanaryTripped => "ransomware_canary_tripped",
         EventKind::RansomwareEntropyBurst => "ransomware_entropy_burst",
         EventKind::PersistenceChanged => "persistence_changed",
+        EventKind::ExecutionBlocked => "execution_blocked",
     }
 }
 

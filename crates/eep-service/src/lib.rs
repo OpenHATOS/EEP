@@ -18,6 +18,7 @@ pub mod store;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
@@ -117,6 +118,18 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_ENABLE_WATCHER", default_value_t = true)]
     pub enable_watcher: bool,
 
+    /// Enable synchronous `fanotify` (`FAN_OPEN_EXEC_PERM`) on-access execution blocking.
+    #[arg(long, env = "EEP_ENABLE_FANOTIFY", default_value_t = false)]
+    pub enable_fanotify: bool,
+
+    /// Deny execution when `fanotify` scanning times out or fails (default: fail-open).
+    #[arg(long, env = "EEP_FANOTIFY_FAIL_CLOSED", default_value_t = false)]
+    pub fanotify_fail_closed: bool,
+
+    /// Maximum milliseconds allowed per `fanotify` scan before applying fail-open/closed policy.
+    #[arg(long, env = "EEP_FANOTIFY_TIMEOUT_MS", default_value_t = 2000)]
+    pub fanotify_timeout_ms: u64,
+
     /// Enable kernel process execution & parent-child lineage telemetry (`sched_process_*`).
     #[arg(long, env = "EEP_ENABLE_PROCESS_MONITOR", default_value_t = false)]
     pub enable_process_monitor: bool,
@@ -207,6 +220,8 @@ pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     threats: Arc<RwLock<ThreatIndex>>,
     yara_rules: Arc<YaraRuleSet>,
+    policy_generation: Arc<AtomicU64>,
+    fanotify_active: Arc<AtomicBool>,
     nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
     auth: AuthPolicy,
     feed_store: Option<FeedStore>,
@@ -339,6 +354,8 @@ impl ServiceState {
             })),
             threats: Arc::new(RwLock::new(threats)),
             yara_rules,
+            policy_generation: Arc::new(AtomicU64::new(1)),
+            fanotify_active: Arc::new(AtomicBool::new(false)),
             nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             auth,
             feed_store,
@@ -374,13 +391,16 @@ impl ServiceState {
             .list_quarantine()
             .map_or(0, |entries| entries.len());
 
+        let mut engine_health = guard.engine_health.clone();
+        engine_health.fanotify_active = self.fanotify_active.load(Ordering::Relaxed);
+
         ServiceStatus {
             endpoint_id: guard.endpoint_id,
             hostname: guard.hostname.clone(),
             os: guard.os.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             protection_status: guard.protection_status,
-            engine_health: guard.engine_health.clone(),
+            engine_health,
             feed_stats,
             quarantined_count,
             api_connected: guard.api_connected,
@@ -526,6 +546,7 @@ impl ServiceState {
             .list_rules()
             .map_err(|e| ServiceError::Internal(e.to_string()))?;
         self.threats.write().await.apply_custom_rules(&rules);
+        self.policy_generation.fetch_add(1, Ordering::Relaxed);
         self.sync_nftables().await;
         Ok(())
     }
@@ -911,6 +932,7 @@ async fn post_feeds_update(
             guard.stats()
         }
     };
+    state.policy_generation.fetch_add(1, Ordering::Relaxed);
     state.sync_nftables().await;
 
     let event = SecurityEvent {
@@ -959,7 +981,9 @@ async fn post_feed_bundle(
             .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
         (meta, guard.stats())
     };
+    state.policy_generation.fetch_add(1, Ordering::Relaxed);
     state.sync_nftables().await;
+    state.policy_generation.fetch_add(1, Ordering::Relaxed);
 
     let event = SecurityEvent {
         id: Uuid::new_v4(),
@@ -1105,6 +1129,7 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
     }
 
     // 4b-d. Start runtime behavioral detection engines if enabled.
+    let fanotify_handle = start_fanotify_guard(&config, &state);
     let proc_monitor_handle = start_process_monitor(&config, &state).await;
     start_ransomware_guard(&config, &state, &shutdown_rx, &mut bg_tasks).await;
     start_persistence_auditor(&config, &state, &shutdown_rx, &mut bg_tasks).await;
@@ -1125,6 +1150,9 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
     }
 
     // 7. Graceful teardown of background engines and OS hooks.
+    if let Some(handle) = fanotify_handle {
+        handle.shutdown();
+    }
     if let Some(handle) = proc_monitor_handle {
         handle.shutdown();
     }
@@ -1145,6 +1173,45 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
     }
 
     Ok(())
+}
+
+fn start_fanotify_guard(
+    config: &ServiceConfig,
+    state: &ServiceState,
+) -> Option<scanner::fanotify::FanotifyHandle> {
+    if !config.enable_fanotify {
+        return None;
+    }
+    let watch_dirs = if config.watch_dirs.is_empty() {
+        discover_download_dirs()
+    } else {
+        config.watch_dirs.clone()
+    };
+    if watch_dirs.is_empty() {
+        warn!("fanotify requested but no watch directories were found");
+        return None;
+    }
+    let policy = scanner::fanotify::FanotifyPolicy {
+        fail_closed: config.fanotify_fail_closed,
+        timeout: Duration::from_millis(config.fanotify_timeout_ms.max(50)),
+        ..scanner::fanotify::FanotifyPolicy::default()
+    };
+    match scanner::fanotify::start_fanotify_monitor(
+        watch_dirs,
+        policy,
+        Arc::clone(&state.threats),
+        Arc::clone(&state.yara_rules),
+        state.store.clone(),
+        Arc::clone(&state.policy_generation),
+        &state.fanotify_active,
+        tokio::runtime::Handle::current(),
+    ) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            warn!(error = %err, "fanotify unavailable; falling back gracefully to inotify");
+            None
+        }
+    }
 }
 
 async fn start_process_monitor(
@@ -1325,6 +1392,9 @@ mod tests {
             dns_listen: DEFAULT_DNS_LISTEN_ADDR.parse().expect("valid dns addr"),
             upstream_dns: "1.1.1.1:53".parse().expect("valid upstream"),
             enable_watcher: false,
+            enable_fanotify: false,
+            fanotify_fail_closed: false,
+            fanotify_timeout_ms: 2000,
             enable_process_monitor: false,
             enable_ransomware_guard: false,
             enable_persistence_auditor: false,

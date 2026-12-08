@@ -34,15 +34,25 @@ pub fn discover_download_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/home") {
         for entry in entries.flatten() {
-            let candidate = entry.path().join("Downloads");
-            if candidate.is_dir() {
+            let home_path = entry.path();
+            let home_ok = std::fs::symlink_metadata(&home_path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+            if !home_ok {
+                continue;
+            }
+            let candidate = home_path.join("Downloads");
+            let is_real_dir = std::fs::symlink_metadata(&candidate)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+            if is_real_dir {
                 dirs.push(candidate);
             }
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         let candidate = PathBuf::from(home).join("Downloads");
-        if candidate.is_dir() && !dirs.contains(&candidate) {
+        let is_real_dir = std::fs::symlink_metadata(&candidate)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+        if is_real_dir && !dirs.contains(&candidate) {
             dirs.push(candidate);
         }
     }

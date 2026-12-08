@@ -596,6 +596,7 @@ mod tests {
                 ransomware_guard_active: true,
                 btrfs_rollback_available: true,
                 persistence_auditor_active: true,
+                fanotify_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

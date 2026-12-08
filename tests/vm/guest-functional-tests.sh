@@ -308,7 +308,59 @@ assert isinstance(entries, list), entries
 '
 echo "Linux persistence foothold auditing verified."
 
-echo "=== [13/13] Verify clean service teardown (nftables + systemd-resolved) ==="
+echo "=== [13/14] Verify fanotify synchronous on-access execution blocking (EPERM) ==="
+eep-cli status --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["engine_health"]["fanotify_active"] is True, s
+'
+FANOTIFY_DIR="/home/eep/Downloads/fanotify-test"
+FANOTIFY_BIN="${FANOTIFY_DIR}/eep-fanotify-test.sh"
+mkdir -p "${FANOTIFY_DIR}"
+printf '#!/bin/sh\necho EEP_FANOTIFY_RAN\n' > "${FANOTIFY_BIN}"
+chmod 0755 "${FANOTIFY_BIN}"
+FANOTIFY_SHA="$(sha256sum "${FANOTIFY_BIN}" | awk "{print \$1}")"
+FANOTIFY_RULE_ID="$(sudo eep-cli rules block sha256 "${FANOTIFY_SHA}" --reason "fanotify-vm-test" --json | python3 -c '
+import json, sys
+print(json.load(sys.stdin)["id"])
+')"
+set +e
+FANOTIFY_OUT="$("${FANOTIFY_BIN}" 2>&1)"
+FANOTIFY_RC=$?
+set -e
+rm -rf "${FANOTIFY_DIR}"
+sudo eep-cli rules remove "${FANOTIFY_RULE_ID}" >/dev/null
+if [[ "${FANOTIFY_RC}" -eq 0 ]] || [[ "${FANOTIFY_OUT}" == *"EEP_FANOTIFY_RAN"* ]]; then
+    echo "FAIL: fanotify did not block malicious execution (rc=${FANOTIFY_RC}, out=${FANOTIFY_OUT})" >&2
+    exit 1
+fi
+FOUND_BLOCKED_EXEC=0
+for _ in $(seq 1 20); do
+    if eep-cli events --limit 30 --json | python3 -c '
+import json, sys
+events = json.load(sys.stdin)
+matches = [
+    e for e in events
+    if e["kind"] == "execution_blocked"
+    and e["severity"] == "critical"
+    and e["target"] == "/home/eep/Downloads/fanotify-test/eep-fanotify-test.sh"
+]
+if matches:
+    print("Fanotify execution blocking verified:", matches[0]["summary"])
+    sys.exit(0)
+sys.exit(1)
+'; then
+        FOUND_BLOCKED_EXEC=1
+        break
+    fi
+    sleep 0.5
+done
+if [[ "${FOUND_BLOCKED_EXEC}" -ne 1 ]]; then
+    echo "FAIL: missing execution_blocked event for ${FANOTIFY_BIN}" >&2
+    exit 1
+fi
+
+echo "=== [14/14] Verify clean service teardown (nftables + systemd-resolved) ==="
 sudo systemctl stop eep-service.service
 sleep 0.5
 if sudo nft list table inet eep >/dev/null 2>&1; then
