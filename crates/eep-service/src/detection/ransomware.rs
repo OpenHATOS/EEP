@@ -375,6 +375,9 @@ pub async fn run_ransomware_guard(
     let mut watcher: RecommendedWatcher =
         notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(event) = res {
+                if event.need_rescan() {
+                    overflow_cb.store(true, Ordering::Release);
+                }
                 if !is_relevant_fs_event(event.kind) {
                     return;
                 }
@@ -396,6 +399,7 @@ pub async fn run_ransomware_guard(
 
     let mut tracker = RansomwareBurstTracker::default();
     let mut tripped_canaries = HashSet::new();
+    reconcile_canaries(&canaries, &mut tripped_canaries, &state).await;
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
