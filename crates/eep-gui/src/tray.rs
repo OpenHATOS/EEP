@@ -239,6 +239,7 @@ mod tests {
                 dns_bypass_protection_active: healthy,
                 download_watcher_active: healthy,
                 process_monitor_active: healthy,
+                ransomware_guard_active: healthy,
                 watched_dirs: Vec::new(),
             },
             feed_stats: FeedStats::default(),
