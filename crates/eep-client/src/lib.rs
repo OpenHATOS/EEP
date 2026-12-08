@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use eep_core::{
     CreateRuleRequest, DnsBypassProtectionRequest, EndpointHeartbeat, EndpointRecord, EventPage,
-    FeedStats, FleetStatus, IsolationRequest, PolicyRule, QuarantineEntry, RestoreRequest,
-    ScanReport, ScanRequest, SecurityEvent, ServiceStatus,
+    FeedStats, FleetStatus, IsolationRequest, PolicyRule, ProcessNode, QuarantineEntry,
+    RestoreRequest, ScanReport, ScanRequest, SecurityEvent, ServiceStatus,
 };
 use thiserror::Error;
 use url::Url;
@@ -259,6 +259,20 @@ impl LocalServiceClient {
                 pairs.append_pair("after", &cursor.to_string());
             }
         }
+        let response = self.http.get(url).send().await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Lists recently observed process nodes from `/api/v1/processes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or returns a non-2xx status.
+    pub async fn list_processes(&self, limit: usize) -> Result<Vec<ProcessNode>, ClientError> {
+        let mut url = self.endpoint("api/v1/processes")?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
         let response = self.http.get(url).send().await?;
         let response = check_status(response).await?;
         Ok(response.json().await?)

@@ -7,6 +7,7 @@
 //! - On-download file scanning (`inotify`) and restricted quarantine vault
 
 pub mod auth;
+pub mod detection;
 pub mod feed_store;
 pub mod feeds;
 pub mod network;
@@ -28,7 +29,7 @@ use eep_client::ApiClient;
 use eep_core::{
     AlertSeverity, CreateRuleRequest, DEFAULT_DATA_DIR, DEFAULT_DNS_LISTEN_ADDR,
     DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest, EndpointHeartbeat, EngineHealth,
-    EventKind, EventPage, FeedStats, IsolationRequest, PolicyRule, ProblemDetails,
+    EventKind, EventPage, FeedStats, IsolationRequest, PolicyRule, ProblemDetails, ProcessNode,
     ProtectionStatus, QuarantineEntry, RestoreRequest, RuleAction, RuleKind, ScanReport,
     ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
 };
@@ -113,6 +114,10 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_ENABLE_WATCHER", default_value_t = true)]
     pub enable_watcher: bool,
 
+    /// Enable kernel process execution & parent-child lineage telemetry (`sched_process_*`).
+    #[arg(long, env = "EEP_ENABLE_PROCESS_MONITOR", default_value_t = false)]
+    pub enable_process_monitor: bool,
+
     /// Allow fetching live online threat feeds (Feodo Tracker, `URLhaus`).
     #[arg(long, env = "EEP_ENABLE_ONLINE_FEEDS", default_value_t = false)]
     pub enable_online_feeds: bool,
@@ -178,6 +183,7 @@ pub struct ServiceState {
     nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
     auth: AuthPolicy,
     feed_store: Option<FeedStore>,
+    process_cache: Arc<RwLock<detection::process::ProcessLineageCache>>,
     store: Store,
     quarantine_dir: PathBuf,
     nftables_enabled: bool,
@@ -295,6 +301,7 @@ impl ServiceState {
             nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             auth,
             feed_store,
+            process_cache: Arc::new(RwLock::new(detection::process::ProcessLineageCache::new())),
             store,
             quarantine_dir,
             nftables_enabled: config.enable_nftables,
@@ -518,6 +525,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/api/v1/network/dns-bypass", post(post_dns_bypass))
         .route("/api/v1/events", get(get_events))
         .route("/api/v1/events/feed", get(get_events_feed))
+        .route("/api/v1/processes", get(get_processes))
         .route("/api/v1/quarantine", get(get_quarantine))
         .route("/api/v1/quarantine/{id}/restore", post(post_restore))
         .route("/api/v1/quarantine/{id}", delete(delete_quarantine))
@@ -595,6 +603,14 @@ async fn get_events_feed(
     }
     .map_err(|e| ServiceError::Internal(e.to_string()))?;
     Ok(Json(page))
+}
+
+async fn get_processes(
+    State(state): State<ServiceState>,
+    Query(query): Query<EventsQuery>,
+) -> Json<Vec<ProcessNode>> {
+    let snapshot = state.process_cache.read().await.snapshot(query.limit);
+    Json(snapshot)
 }
 
 async fn get_quarantine(
@@ -794,6 +810,7 @@ async fn post_feeds_update(
         target: "threat_feeds".to_owned(),
         rule_name: None,
         occurred_at: Timestamp::now(),
+        process: None,
     };
     let _ = state.store.insert_event(&event);
     Ok(Json(feed_stats))
@@ -845,6 +862,7 @@ async fn post_feed_bundle(
         target: "threat_feeds".to_owned(),
         rule_name: Some(meta.source),
         occurred_at: Timestamp::now(),
+        process: None,
     };
     let _ = state.store.insert_event(&event);
     Ok(Json(feed_stats))
@@ -972,6 +990,9 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
         }
     }
 
+    // 4b. Start kernel process execution & lineage telemetry monitor if enabled.
+    let proc_monitor_handle = start_process_monitor(&config, &state).await;
+
     // 5. Optional upstream API heartbeat loop (omitted in local-only mode).
     if state.api_client.is_some() {
         let sync_state = state.clone();
@@ -1000,6 +1021,9 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
     }
 
     // 7. Graceful teardown of background engines and OS hooks.
+    if let Some(handle) = proc_monitor_handle {
+        handle.shutdown();
+    }
     let _ = shutdown_tx.send(true);
     for handle in bg_tasks {
         let _ = handle.await;
@@ -1017,6 +1041,31 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
     }
 
     Ok(())
+}
+
+async fn start_process_monitor(
+    config: &ServiceConfig,
+    state: &ServiceState,
+) -> Option<detection::process::ProcessMonitorHandle> {
+    if !config.enable_process_monitor {
+        return None;
+    }
+    match detection::process::spawn_process_monitor(
+        state.store.clone(),
+        Arc::clone(&state.process_cache),
+    )
+    .await
+    {
+        Ok(handle) => {
+            let mut guard = state.inner.write().await;
+            guard.engine_health.process_monitor_active = true;
+            Some(handle)
+        }
+        Err(err) => {
+            warn!(error = %err, "failed to start process lineage monitor");
+            None
+        }
+    }
 }
 
 fn parse_octal_mode(raw: &str) -> Result<u32, String> {
@@ -1092,6 +1141,7 @@ mod tests {
             dns_listen: DEFAULT_DNS_LISTEN_ADDR.parse().expect("valid dns addr"),
             upstream_dns: "1.1.1.1:53".parse().expect("valid upstream"),
             enable_watcher: false,
+            enable_process_monitor: false,
             enable_online_feeds: false,
             feed_public_key: None,
             api_url: None,

@@ -373,10 +373,18 @@ impl AppModel {
         }
         let mut list = column![].spacing(6);
         for ev in &self.events {
-            list = list.push(text(format!(
-                "[{}] {:?} — {} ({})",
-                ev.occurred_at, ev.kind, ev.summary, ev.target
-            )));
+            let label = if let Some(proc_ctx) = &ev.process {
+                format!(
+                    "[{}] {:?} — {} ({}) [lineage: {}]",
+                    ev.occurred_at, ev.kind, ev.summary, ev.target, proc_ctx.lineage
+                )
+            } else {
+                format!(
+                    "[{}] {:?} — {} ({})",
+                    ev.occurred_at, ev.kind, ev.summary, ev.target
+                )
+            };
+            list = list.push(text(label));
         }
         scrollable(list).height(Length::Fill).into()
     }
