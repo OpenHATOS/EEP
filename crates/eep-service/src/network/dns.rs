@@ -124,6 +124,12 @@ pub async fn configure_systemd_resolved(dns_listen: SocketAddr) -> std::io::Resu
     let dropin = Path::new(RESOLVED_DROPIN_PATH);
     if let Some(parent) = dropin.parent() {
         tokio::fs::create_dir_all(parent).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).await;
+        }
     }
     let content = format!(
         "# Managed by eep-service. Removed automatically on service stop.\n\
@@ -133,6 +139,11 @@ pub async fn configure_systemd_resolved(dns_listen: SocketAddr) -> std::io::Resu
         dns_listen.ip()
     );
     tokio::fs::write(dropin, content).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(dropin, std::fs::Permissions::from_mode(0o644)).await?;
+    }
     let status = Command::new("systemctl")
         .args(["restart", "systemd-resolved"])
         .status()

@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>OpenHATOS</vendor>
+  <vendor_url>https://github.com/OpenHATOS/EEP</vendor_url>
+
+  <action id="org.openhatos.eep.manage-isolation">
+    <description>Toggle host network isolation</description>
+    <message>Authentication is required to change host network isolation on this endpoint.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.eep.manage-network">
+    <description>Configure DNS bypass protection</description>
+    <message>Authentication is required to modify DNS bypass protection rules.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.eep.manage-quarantine">
+    <description>Manage quarantined files</description>
+    <message>Authentication is required to quarantine, restore, or delete quarantined files.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.eep.manage-policy">
+    <description>Manage endpoint security policy rules</description>
+    <message>Authentication is required to add or remove endpoint allow/block rules.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.eep.update-feeds">
+    <description>Refresh threat intelligence feeds</description>
+    <message>Authentication is required to refresh endpoint threat intelligence feeds.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.eep.trigger-sync">
+    <description>Synchronize endpoint state with management API</description>
+    <message>Authentication is required to trigger an immediate management API sync.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

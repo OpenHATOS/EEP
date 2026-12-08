@@ -6,6 +6,7 @@
 //! - Malicious FQDN & URL-host blocking via a local DNS filter (`systemd-resolved`)
 //! - On-download file scanning (`inotify`) and restricted quarantine vault
 
+pub mod auth;
 pub mod feeds;
 pub mod network;
 pub mod scanner;
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -40,6 +41,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::auth::{AuthPolicy, PeerCreds, PolkitAction};
 use crate::feeds::{ThreatIndex, extract_url_host, normalize_fqdn, parse_ip_or_cidr};
 use crate::network::{dns, nftables};
 use crate::scanner::engine::scan_file;
@@ -58,6 +60,14 @@ pub struct ServiceConfig {
     /// Unix domain socket path for local CLI/GUI IPC.
     #[arg(long, env = "EEP_SOCKET_PATH", default_value = DEFAULT_LOCAL_SOCKET_PATH)]
     pub socket: PathBuf,
+
+    /// Octal permissions mode for the Unix domain socket (e.g., `0666` or `0660`).
+    #[arg(long, env = "EEP_SOCKET_MODE", default_value = "0666", value_parser = parse_octal_mode)]
+    pub socket_mode: u32,
+
+    /// Enforce Polkit (`org.openhatos.eep.*`) authorization for privileged local operations.
+    #[arg(long, env = "EEP_ENFORCE_POLKIT", default_value_t = false)]
+    pub enforce_polkit: bool,
 
     /// Optional loopback TCP listen address (if set, listens on TCP instead of Unix socket).
     #[arg(long, env = "EEP_SERVICE_LISTEN")]
@@ -122,6 +132,8 @@ pub struct ServiceConfig {
 pub enum ServiceError {
     /// Invalid client input.
     BadRequest(String),
+    /// Caller lacks Polkit or root authorization for the requested operation.
+    Forbidden(String),
     /// Requested resource does not exist.
     NotFound(String),
     /// Internal I/O or database failure.
@@ -132,6 +144,7 @@ impl IntoResponse for ServiceError {
     fn into_response(self) -> Response {
         let (status, title, detail) = match self {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Bad Request", msg),
+            Self::Forbidden(msg) => (StatusCode::FORBIDDEN, "Forbidden", msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "Not Found", msg),
             Self::Internal(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -155,6 +168,7 @@ pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     threats: Arc<RwLock<ThreatIndex>>,
     nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    auth: AuthPolicy,
     store: Store,
     quarantine_dir: PathBuf,
     nftables_enabled: bool,
@@ -223,6 +237,12 @@ impl ServiceState {
         let existing_rules = store.list_rules()?;
         threats.apply_custom_rules(&existing_rules);
 
+        let auth = if config.enforce_polkit {
+            AuthPolicy::Polkit
+        } else {
+            AuthPolicy::Disabled
+        };
+
         Ok(Self {
             inner: Arc::new(RwLock::new(InnerState {
                 endpoint_id: Uuid::new_v4(),
@@ -236,6 +256,7 @@ impl ServiceState {
             })),
             threats: Arc::new(RwLock::new(threats)),
             nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            auth,
             store,
             quarantine_dir,
             nftables_enabled: config.enable_nftables,
@@ -243,6 +264,18 @@ impl ServiceState {
             api_client,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),
         })
+    }
+
+    /// Authorizes a privileged [`PolkitAction`] for the incoming connection's peer credentials.
+    async fn authorize(
+        &self,
+        action: PolkitAction,
+        creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+    ) -> Result<(), ServiceError> {
+        self.auth
+            .authorize(action, creds.map(|Extension(ConnectInfo(c))| c))
+            .await
+            .map_err(ServiceError::Forbidden)
     }
 
     /// Returns a snapshot of the current [`ServiceStatus`].
@@ -428,7 +461,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(30),
+            Duration::from_secs(60),
         ));
 
     Router::new()
@@ -457,21 +490,31 @@ async fn get_status(State(state): State<ServiceState>) -> Json<ServiceStatus> {
     Json(state.status().await)
 }
 
-async fn post_sync(State(state): State<ServiceState>) -> Json<ServiceStatus> {
-    Json(state.sync_once().await)
+async fn post_sync(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+) -> Result<Json<ServiceStatus>, ServiceError> {
+    state.authorize(PolkitAction::TriggerSync, creds).await?;
+    Ok(Json(state.sync_once().await))
 }
 
 async fn post_isolation(
     State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
     Json(payload): Json<IsolationRequest>,
-) -> Json<ServiceStatus> {
-    Json(state.set_isolation(payload.isolated).await)
+) -> Result<Json<ServiceStatus>, ServiceError> {
+    state
+        .authorize(PolkitAction::ManageIsolation, creds)
+        .await?;
+    Ok(Json(state.set_isolation(payload.isolated).await))
 }
 
 async fn post_dns_bypass(
     State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
     Json(payload): Json<DnsBypassProtectionRequest>,
 ) -> Result<Json<ServiceStatus>, ServiceError> {
+    state.authorize(PolkitAction::ManageNetwork, creds).await?;
     Ok(Json(
         state.set_dns_bypass_protection(payload.enabled).await?,
     ))
@@ -500,9 +543,13 @@ async fn get_quarantine(
 
 async fn post_restore(
     State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
     AxumPath(id): AxumPath<Uuid>,
     Json(payload): Json<RestoreRequest>,
 ) -> Result<Json<QuarantineEntry>, ServiceError> {
+    state
+        .authorize(PolkitAction::ManageQuarantine, creds)
+        .await?;
     let existing = state
         .store
         .get_quarantine(id)
@@ -511,6 +558,7 @@ async fn post_restore(
 
     // Add SHA-256 allowlist rule BEFORE restoring so the download watcher won't re-quarantine it.
     if payload.allowlist_hash {
+        state.authorize(PolkitAction::ManagePolicy, creds).await?;
         let allow_rule = PolicyRule {
             id: Uuid::new_v4(),
             kind: RuleKind::Sha256,
@@ -542,8 +590,12 @@ async fn post_restore(
 
 async fn delete_quarantine(
     State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<StatusCode, ServiceError> {
+    state
+        .authorize(PolkitAction::ManageQuarantine, creds)
+        .await?;
     let store = state.store.clone();
     tokio::task::spawn_blocking(move || delete_entry(id, &store))
         .await
@@ -560,8 +612,14 @@ async fn delete_quarantine(
 
 async fn post_scan(
     State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
     Json(req): Json<ScanRequest>,
 ) -> Result<Json<ScanReport>, ServiceError> {
+    if req.quarantine_if_malicious {
+        state
+            .authorize(PolkitAction::ManageQuarantine, creds)
+            .await?;
+    }
     let path = PathBuf::from(&req.path);
     if !path.is_file() {
         return Err(ServiceError::BadRequest(format!(
@@ -603,8 +661,10 @@ async fn get_rules(
 
 async fn post_rule(
     State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
     Json(req): Json<CreateRuleRequest>,
 ) -> Result<(StatusCode, Json<PolicyRule>), ServiceError> {
+    state.authorize(PolkitAction::ManagePolicy, creds).await?;
     let normalized = validate_rule_value(req.kind, &req.value)?;
     let rule = PolicyRule {
         id: Uuid::new_v4(),
@@ -624,8 +684,10 @@ async fn post_rule(
 
 async fn delete_rule(
     State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<StatusCode, ServiceError> {
+    state.authorize(PolkitAction::ManagePolicy, creds).await?;
     let removed = state
         .store
         .delete_rule(id)
@@ -639,7 +701,9 @@ async fn delete_rule(
 
 async fn post_feeds_update(
     State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
 ) -> Result<Json<FeedStats>, ServiceError> {
+    state.authorize(PolkitAction::UpdateFeeds, creds).await?;
     let feed_stats = {
         let mut guard = state.threats.write().await;
         guard.load_baseline();
@@ -811,7 +875,7 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
             .with_graceful_shutdown(shutdown_signal())
             .await?;
     } else {
-        serve_unix_socket(&config.socket, app).await?;
+        serve_unix_socket(&config.socket, config.socket_mode, app).await?;
     }
 
     // 7. Graceful teardown of background engines and OS hooks.
@@ -834,8 +898,17 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+fn parse_octal_mode(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim().trim_start_matches("0o");
+    u32::from_str_radix(trimmed, 8).map_err(|e| format!("invalid octal socket mode `{raw}`: {e}"))
+}
+
 #[cfg(unix)]
-async fn serve_unix_socket(socket_path: &Path, app: Router) -> std::io::Result<()> {
+async fn serve_unix_socket(
+    socket_path: &Path,
+    socket_mode: u32,
+    app: Router,
+) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     if let Some(parent) = socket_path.parent() {
@@ -846,17 +919,27 @@ async fn serve_unix_socket(socket_path: &Path, app: Router) -> std::io::Result<(
     }
 
     let listener = tokio::net::UnixListener::bind(socket_path)?;
-    // Allow local users in the service group (or workstation user) to connect.
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666))?;
-    info!(socket = %socket_path.display(), "eep-service listening on Unix socket");
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(socket_mode))?;
+    info!(
+        socket = %socket_path.display(),
+        mode = format_args!("{socket_mode:04o}"),
+        "eep-service listening on Unix socket"
+    );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<PeerCreds>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
 }
 
 #[cfg(not(unix))]
-async fn serve_unix_socket(_socket_path: &Path, _app: Router) -> std::io::Result<()> {
+async fn serve_unix_socket(
+    _socket_path: &Path,
+    _socket_mode: u32,
+    _app: Router,
+) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Unix domain sockets are only supported on Unix platforms; pass --listen",
@@ -876,6 +959,8 @@ mod tests {
     fn test_config(data_dir: PathBuf) -> ServiceConfig {
         ServiceConfig {
             socket: data_dir.join("eep.sock"),
+            socket_mode: 0o666,
+            enforce_polkit: false,
             listen: None,
             data_dir,
             watch_dirs: Vec::new(),
@@ -1004,5 +1089,102 @@ mod tests {
             .await
             .expect("router");
         assert_eq!(disable_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn polkit_enforcement_allows_reads_and_gates_mutations() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = test_config(dir.path().to_path_buf());
+        config.enforce_polkit = true;
+        let state = ServiceState::in_memory(&config, dir.path().join("quarantine"))
+            .expect("in-memory state");
+        let app = build_router(state);
+
+        let non_root = ConnectInfo(PeerCreds {
+            uid: 1000,
+            gid: 1000,
+            pid: None,
+        });
+        let root = ConnectInfo(PeerCreds {
+            uid: 0,
+            gid: 0,
+            pid: Some(1),
+        });
+
+        // Unprivileged reads succeed.
+        let status_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/status")
+                    .extension(non_root)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(status_res.status(), StatusCode::OK);
+
+        let events_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/events")
+                    .extension(non_root)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(events_res.status(), StatusCode::OK);
+
+        // Unprivileged mutations are rejected with 403 Forbidden (RFC 9457).
+        for (uri, body) in [
+            ("/api/v1/isolation", r#"{"isolated":true}"#),
+            ("/api/v1/network/dns-bypass", r#"{"enabled":false}"#),
+            (
+                "/api/v1/rules",
+                r#"{"kind":"fqdn","value":"blocked.example","action":"block","reason":null}"#,
+            ),
+            ("/api/v1/feeds/update", ""),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .extension(non_root)
+                        .body(Body::from(body))
+                        .expect("req"),
+                )
+                .await
+                .expect("router");
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {uri}"
+            );
+        }
+
+        // Root caller succeeds on mutating endpoints.
+        let root_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rules")
+                    .header("content-type", "application/json")
+                    .extension(root)
+                    .body(Body::from(
+                        r#"{"kind":"fqdn","value":"blocked.example","action":"block","reason":"root"}"#,
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(root_res.status(), StatusCode::CREATED);
     }
 }
