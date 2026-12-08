@@ -372,15 +372,19 @@ pub async fn run_ransomware_guard(
     let (tx, mut rx) = mpsc::channel::<Event>(1024);
     let overflow_flag = Arc::new(AtomicBool::new(false));
     let overflow_cb = Arc::clone(&overflow_flag);
-    let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res| {
-        if let Ok(event) = res
-            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(event)
-        {
-            overflow_cb.store(true, Ordering::Release);
-            warn!("ransomware watcher event queue full; scheduling canary reconciliation");
-        }
-    })
-    .map_err(|e| format!("failed to initialize ransomware watcher: {e}"))?;
+    let mut watcher: RecommendedWatcher =
+        notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if let Ok(event) = res {
+                if !is_relevant_fs_event(event.kind) {
+                    return;
+                }
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(event) {
+                    overflow_cb.store(true, Ordering::Release);
+                    warn!("ransomware watcher event queue full; scheduling canary reconciliation");
+                }
+            }
+        })
+        .map_err(|e| format!("failed to initialize ransomware watcher: {e}"))?;
 
     for dir in canaries.watched_dirs() {
         if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
@@ -423,6 +427,34 @@ pub async fn run_ransomware_guard(
     Ok(())
 }
 
+fn is_relevant_fs_event(kind: NotifyEventKind) -> bool {
+    matches!(
+        kind,
+        NotifyEventKind::Access(AccessKind::Close(AccessMode::Write))
+            | NotifyEventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Name(_))
+            | NotifyEventKind::Create(_)
+            | NotifyEventKind::Remove(_)
+    )
+}
+
+fn canary_intact(path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(CANARY_PAYLOAD.len() + 1);
+    if file
+        .take((CANARY_PAYLOAD.len() + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    buf.as_slice() == CANARY_PAYLOAD
+}
+
 async fn reconcile_canaries(
     canaries: &CanarySet,
     tripped_canaries: &mut HashSet<PathBuf>,
@@ -432,9 +464,7 @@ async fn reconcile_canaries(
         if tripped_canaries.contains(path) {
             continue;
         }
-        let intact = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
-            && std::fs::read(path).is_ok_and(|bytes| bytes == CANARY_PAYLOAD);
-        if !intact {
+        if !canary_intact(path) {
             tripped_canaries.insert(path.clone());
             record_canary_trip(path, "tampered or removed (reconciled)", state).await;
         }
