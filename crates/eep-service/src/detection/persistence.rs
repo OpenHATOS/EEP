@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 use crate::store::Store;
 
+/// Prefix used for oversized artifacts whose full contents cannot be hashed within budget.
+const OVERSIZED_DIGEST_PREFIX: &str = "oversized:";
 /// Maximum per-artifact byte budget for hashing persistence files (`256 KiB`).
 const MAX_PERSISTENCE_HASH_BYTES: u64 = 256 * 1024;
 /// Maximum bytes buffered in memory for generating human-readable summaries (`16 KiB`).
@@ -214,10 +216,15 @@ pub fn diff_persistence(
                 kind: PersistenceChangeKind::Added,
                 entry: entry.clone(),
             }),
-            Some(&prev_hash) if prev_hash != entry.sha256 => changes.push(PersistenceChange {
-                kind: PersistenceChangeKind::Modified,
-                entry: entry.clone(),
-            }),
+            Some(&prev_hash)
+                if prev_hash != entry.sha256
+                    || entry.sha256.starts_with(OVERSIZED_DIGEST_PREFIX) =>
+            {
+                changes.push(PersistenceChange {
+                    kind: PersistenceChangeKind::Modified,
+                    entry: entry.clone(),
+                });
+            }
             Some(_) => {}
         }
     }
@@ -455,7 +462,7 @@ fn oversized_entry(
     PersistenceEntry {
         vector,
         path: path.to_string_lossy().into_owned(),
-        sha256: format!("oversized:{len}"),
+        sha256: format!("{OVERSIZED_DIGEST_PREFIX}{len}"),
         summary: format!(
             "oversized persistence artifact ({len} bytes, exceeds {MAX_PERSISTENCE_HASH_BYTES}-byte limit)"
         ),
@@ -628,7 +635,12 @@ mod tests {
         assert!(events.iter().any(|ev| ev.target.ends_with("a0000101")));
         assert!(events.iter().any(|ev| ev.target.ends_with(".bashrc")));
 
-        // Subsequent unchanged pass emits zero new alerts.
+        // Unchanged oversized .bashrc remains unverified and still raises an alert even at equal length.
+        assert_eq!(audit_once(&store, &roots), 1);
+
+        // Once .bashrc is back within the hashing limit and recorded, unchanged passes emit zero alerts.
+        fs::write(&bashrc, b"export PATH=$PATH:/usr/local/bin\n").expect("shrink .bashrc");
+        assert_eq!(audit_once(&store, &roots), 1);
         assert_eq!(audit_once(&store, &roots), 0);
     }
 }
