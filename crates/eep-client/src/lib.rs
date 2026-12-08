@@ -8,9 +8,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use eep_core::{
-    CreateRuleRequest, DnsBypassProtectionRequest, EndpointHeartbeat, EndpointRecord, FeedStats,
-    FleetStatus, IsolationRequest, PolicyRule, QuarantineEntry, RestoreRequest, ScanReport,
-    ScanRequest, SecurityEvent, ServiceStatus,
+    CreateRuleRequest, DnsBypassProtectionRequest, EndpointHeartbeat, EndpointRecord, EventPage,
+    FeedStats, FleetStatus, IsolationRequest, PolicyRule, QuarantineEntry, RestoreRequest,
+    ScanReport, ScanRequest, SecurityEvent, ServiceStatus,
 };
 use thiserror::Error;
 use url::Url;
@@ -233,6 +233,32 @@ impl LocalServiceClient {
         let mut url = self.endpoint("api/v1/events")?;
         url.query_pairs_mut()
             .append_pair("limit", &limit.to_string());
+        let response = self.http.get(url).send().await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Lists insertion-ordered security events from `/api/v1/events/feed`.
+    ///
+    /// When `after` is `None`, returns an empty `events` list and the latest insertion cursor
+    /// (`next_cursor`) so a notifier can start tailing new events from that point onward.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or returns a non-2xx status.
+    pub async fn list_events_feed(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<EventPage, ClientError> {
+        let mut url = self.endpoint("api/v1/events/feed")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("limit", &limit.to_string());
+            if let Some(cursor) = after {
+                pairs.append_pair("after", &cursor.to_string());
+            }
+        }
         let response = self.http.get(url).send().await?;
         let response = check_status(response).await?;
         Ok(response.json().await?)

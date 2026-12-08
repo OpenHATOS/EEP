@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use eep_core::{
-    AlertSeverity, EventKind, PolicyRule, QuarantineEntry, RuleAction, RuleKind, SecurityEvent,
+    AlertSeverity, EventKind, EventPage, PolicyRule, QuarantineEntry, RuleAction, RuleKind,
+    SecurityEvent,
 };
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
@@ -141,6 +142,34 @@ impl Store {
         Ok(())
     }
 
+    fn decode_event_row(
+        id_str: &str,
+        kind_str: &str,
+        sev_str: &str,
+        summary: String,
+        target: String,
+        rule_name: Option<String>,
+        ts_str: &str,
+    ) -> Result<SecurityEvent, StoreError> {
+        let id = Uuid::parse_str(id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+        let kind: EventKind =
+            serde_json::from_str(kind_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+        let severity: AlertSeverity =
+            serde_json::from_str(sev_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+        let occurred_at: Timestamp = ts_str
+            .parse()
+            .map_err(|e: jiff::Error| StoreError::CorruptRecord(e.to_string()))?;
+        Ok(SecurityEvent {
+            id,
+            kind,
+            severity,
+            summary,
+            target,
+            rule_name,
+            occurred_at,
+        })
+    }
+
     /// Returns the most recent security events up to `limit`.
     ///
     /// # Errors
@@ -171,26 +200,71 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (id_str, kind_str, sev_str, summary, target, rule_name, ts_str) = row?;
-            let id =
-                Uuid::parse_str(&id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
-            let kind: EventKind = serde_json::from_str(&kind_str)
-                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
-            let severity: AlertSeverity = serde_json::from_str(&sev_str)
-                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
-            let occurred_at: Timestamp = ts_str
-                .parse()
-                .map_err(|e: jiff::Error| StoreError::CorruptRecord(e.to_string()))?;
-            out.push(SecurityEvent {
-                id,
-                kind,
-                severity,
-                summary,
-                target,
-                rule_name,
-                occurred_at,
-            });
+            out.push(Self::decode_event_row(
+                &id_str, &kind_str, &sev_str, summary, target, rule_name, &ts_str,
+            )?);
         }
         Ok(out)
+    }
+
+    /// Returns the current maximum insertion sequence (`rowid`) in the `events` table, or `0` if empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying fails.
+    pub fn latest_event_cursor(&self) -> Result<u64, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let max_rowid: i64 =
+            conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM events", [], |row| {
+                row.get(0)
+            })?;
+        Ok(u64::try_from(max_rowid).unwrap_or(0))
+    }
+
+    /// Returns security events inserted strictly after `after_seq`, ordered by insertion (`rowid ASC`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding fails.
+    pub fn list_events_after(&self, after_seq: u64, limit: usize) -> Result<EventPage, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
+        let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
+        let mut stmt = conn.prepare(
+            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at
+             FROM events
+             WHERE rowid > ?1
+             ORDER BY rowid ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after_i64, limit_i64], |row| {
+            let seq: i64 = row.get(0)?;
+            let id_str: String = row.get(1)?;
+            let kind_str: String = row.get(2)?;
+            let sev_str: String = row.get(3)?;
+            let summary: String = row.get(4)?;
+            let target: String = row.get(5)?;
+            let rule_name: Option<String> = row.get(6)?;
+            let ts_str: String = row.get(7)?;
+            Ok((
+                seq, id_str, kind_str, sev_str, summary, target, rule_name, ts_str,
+            ))
+        })?;
+
+        let mut events = Vec::new();
+        let mut next_cursor = after_seq;
+        for row in rows {
+            let (seq, id_str, kind_str, sev_str, summary, target, rule_name, ts_str) = row?;
+            let seq_u64 = u64::try_from(seq).unwrap_or(next_cursor);
+            next_cursor = next_cursor.max(seq_u64);
+            events.push(Self::decode_event_row(
+                &id_str, &kind_str, &sev_str, summary, target, rule_name, &ts_str,
+            )?);
+        }
+        Ok(EventPage {
+            events,
+            next_cursor,
+        })
     }
 
     /// Persists a [`QuarantineEntry`].
@@ -412,5 +486,51 @@ mod tests {
         assert_eq!(store.list_rules().expect("list rules").len(), 1);
         assert!(store.delete_rule(rule.id).expect("delete rule"));
         assert_eq!(store.list_rules().expect("list rules").len(), 0);
+    }
+
+    #[test]
+    fn list_events_after_drains_by_insertion_order() {
+        let store = Store::open_in_memory().expect("in-memory sqlite");
+        assert_eq!(store.latest_event_cursor().expect("empty cursor"), 0);
+
+        let ts_same: Timestamp = "2026-12-08T12:00:05Z".parse().expect("timestamp");
+        let ts_earlier: Timestamp = "2026-12-08T12:00:01Z".parse().expect("timestamp");
+
+        // Insert 3 events with identical timestamps and 1 inserted later with an earlier occurred_at.
+        let timestamps = [ts_same, ts_same, ts_same, ts_earlier];
+        for (idx, occurred_at) in timestamps.into_iter().enumerate() {
+            let event = SecurityEvent {
+                id: Uuid::new_v4(),
+                kind: EventKind::NetworkFqdnBlocked,
+                severity: AlertSeverity::High,
+                summary: format!("event {idx}"),
+                target: format!("host-{idx}.invalid"),
+                rule_name: None,
+                occurred_at,
+            };
+            store.insert_event(&event).expect("insert event");
+        }
+
+        assert_eq!(store.latest_event_cursor().expect("populated cursor"), 4);
+
+        let page1 = store.list_events_after(0, 2).expect("page 1");
+        assert_eq!(page1.events.len(), 2);
+        assert_eq!(page1.events[0].summary, "event 0");
+        assert_eq!(page1.events[1].summary, "event 1");
+        assert_eq!(page1.next_cursor, 2);
+
+        let page2 = store
+            .list_events_after(page1.next_cursor, 2)
+            .expect("page 2");
+        assert_eq!(page2.events.len(), 2);
+        assert_eq!(page2.events[0].summary, "event 2");
+        assert_eq!(page2.events[1].summary, "event 3");
+        assert_eq!(page2.next_cursor, 4);
+
+        let page3 = store
+            .list_events_after(page2.next_cursor, 2)
+            .expect("page 3");
+        assert_eq!(page3.events.len(), 0);
+        assert_eq!(page3.next_cursor, 4);
     }
 }

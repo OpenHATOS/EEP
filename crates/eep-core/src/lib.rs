@@ -222,6 +222,15 @@ pub struct SecurityEvent {
     pub occurred_at: Timestamp,
 }
 
+/// Paginated insertion-order slice of security events returned by the local event feed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventPage {
+    /// Events ordered oldest-inserted first (`rowid ASC`).
+    pub events: Vec<SecurityEvent>,
+    /// Monotonic insertion cursor to pass as `after` on the next poll.
+    pub next_cursor: u64,
+}
+
 /// Metadata for a file stored inside the local quarantine vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineEntry {

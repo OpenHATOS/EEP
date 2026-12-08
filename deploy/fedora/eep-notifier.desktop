@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OpenHATOS EEP Notifier
+Comment=GNOME desktop notifications and tray indicator for OpenHATOS EEP
+Exec=/usr/local/bin/eep-gui --notifier
+Icon=security-high
+Terminal=false
+Categories=System;Security;
+X-GNOME-Autostart-enabled=true

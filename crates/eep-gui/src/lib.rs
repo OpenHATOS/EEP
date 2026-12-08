@@ -3,6 +3,12 @@
 //! Communicates asynchronously with the local `eep-service` daemon over its Unix domain socket
 //! (`/run/eep/eep.sock`) so IPC I/O never blocks the UI thread.
 
+pub mod notifications;
+pub mod tray;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use eep_client::LocalServiceClient;
 use eep_core::{
     CreateRuleRequest, DEFAULT_LOCAL_SOCKET_PATH, PolicyRule, ProtectionStatus, QuarantineEntry,
@@ -10,7 +16,14 @@ use eep_core::{
 };
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Length, Task};
+use tokio::sync::RwLock;
+use tracing::{info, warn};
 use uuid::Uuid;
+
+use crate::notifications::{
+    EventTracker, NotificationRateLimiter, map_event_to_notification, send_dbus_notification,
+};
+use crate::tray::TrayPosture;
 
 /// Active view tab inside `eep-gui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +449,106 @@ async fn fetch_snapshot(target: String) -> Result<DashboardSnapshot, String> {
         quarantine,
         rules,
     })
+}
+
+/// Runs the lightweight background desktop notifier and `StatusNotifier` tray indicator.
+///
+/// Polls `eep-service` over `socket_path` every 3 seconds, updates the tray posture, and
+/// dispatches rate-limited `FreeDesktop` D-Bus notifications for new [`SecurityEvent`]s.
+///
+/// # Errors
+///
+/// Returns an error if the local service client cannot be constructed.
+pub async fn run_notifier(socket_path: String) -> Result<(), String> {
+    const EVENT_PAGE_SIZE: usize = 100;
+    const MAX_PAGES_PER_TICK: usize = 50;
+
+    let client = LocalServiceClient::new(&socket_path).map_err(|e| e.to_string())?;
+    let posture = Arc::new(RwLock::new(TrayPosture::Offline));
+    let mut last_posture = TrayPosture::Offline;
+
+    #[cfg(target_os = "linux")]
+    let tray_conn = match crate::tray::register_tray_indicator(Arc::clone(&posture)).await {
+        Ok(conn) => {
+            info!("registered StatusNotifierItem tray indicator");
+            Some(conn)
+        }
+        Err(err) => {
+            warn!(error = %err, "tray indicator registration unavailable; continuing with notifications");
+            None
+        }
+    };
+
+    let startup_time = std::time::SystemTime::now();
+    let mut tracker = EventTracker::default();
+    let mut limiter = NotificationRateLimiter::default();
+    let mut event_cursor: Option<u64> = client
+        .list_events_feed(None, 1)
+        .await
+        .ok()
+        .map(|page| page.next_cursor);
+
+    let mut ticker = tokio::time::interval(Duration::from_secs(3));
+    loop {
+        ticker.tick().await;
+
+        let next_posture = match client.status().await {
+            Ok(status) => TrayPosture::from_status(Some(&status)),
+            Err(_) => TrayPosture::Offline,
+        };
+        if next_posture != last_posture {
+            *posture.write().await = next_posture;
+            last_posture = next_posture;
+            #[cfg(target_os = "linux")]
+            if let Some(ref conn) = tray_conn
+                && let Err(err) = crate::tray::notify_posture_changed(conn, next_posture).await
+            {
+                warn!(error = %err, "failed to emit tray posture change signals");
+            }
+        }
+
+        let Some(mut cursor) = event_cursor else {
+            if let Ok(page) = client.list_events_feed(None, 1).await {
+                if let Ok(recent) = client.list_events(100).await {
+                    for ev in tracker.collect_new(&recent) {
+                        if std::time::SystemTime::from(ev.occurred_at) >= startup_time
+                            && limiter.should_notify(&ev, Instant::now())
+                        {
+                            let notif = map_event_to_notification(&ev);
+                            if let Err(err) = send_dbus_notification(&notif).await {
+                                warn!(error = %err, "failed to dispatch desktop notification");
+                            }
+                        }
+                    }
+                }
+                event_cursor = Some(page.next_cursor);
+            }
+            continue;
+        };
+
+        for _ in 0..MAX_PAGES_PER_TICK {
+            let Ok(page) = client.list_events_feed(Some(cursor), EVENT_PAGE_SIZE).await else {
+                break;
+            };
+            let page_len = page.events.len();
+            let next_cursor = page.next_cursor;
+            event_cursor = Some(next_cursor);
+
+            for ev in tracker.collect_new_chronological(&page.events) {
+                if limiter.should_notify(&ev, Instant::now()) {
+                    let notif = map_event_to_notification(&ev);
+                    if let Err(err) = send_dbus_notification(&notif).await {
+                        warn!(error = %err, "failed to dispatch desktop notification");
+                    }
+                }
+            }
+
+            if page_len < EVENT_PAGE_SIZE || next_cursor == cursor {
+                break;
+            }
+            cursor = next_cursor;
+        }
+    }
 }
 
 /// Launches the Iced desktop application.
