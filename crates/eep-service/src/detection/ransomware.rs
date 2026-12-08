@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eep_core::{AlertSeverity, EventKind, SecurityEvent};
@@ -368,11 +370,14 @@ pub async fn run_ransomware_guard(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let (tx, mut rx) = mpsc::channel::<Event>(1024);
+    let overflow_flag = Arc::new(AtomicBool::new(false));
+    let overflow_cb = Arc::clone(&overflow_flag);
     let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res| {
         if let Ok(event) = res
             && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(event)
         {
-            warn!("ransomware watcher event queue full; dropping event");
+            overflow_cb.store(true, Ordering::Release);
+            warn!("ransomware watcher event queue full; scheduling canary reconciliation");
         }
     })
     .map_err(|e| format!("failed to initialize ransomware watcher: {e}"))?;
@@ -386,6 +391,8 @@ pub async fn run_ransomware_guard(
     }
 
     let mut tracker = RansomwareBurstTracker::default();
+    let mut tripped_canaries = HashSet::new();
+    let mut reconcile_tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -393,11 +400,19 @@ pub async fn run_ransomware_guard(
                     break;
                 }
             }
+            _ = reconcile_tick.tick() => {
+                if overflow_flag.swap(false, Ordering::AcqRel) {
+                    reconcile_canaries(&canaries, &mut tripped_canaries, &state).await;
+                }
+            }
             maybe_event = rx.recv() => {
                 let Some(event) = maybe_event else {
                     break;
                 };
-                handle_fs_event(&event, &canaries, &mut tracker, &state).await;
+                handle_fs_event(&event, &canaries, &mut tracker, &mut tripped_canaries, &state).await;
+                if overflow_flag.swap(false, Ordering::AcqRel) {
+                    reconcile_canaries(&canaries, &mut tripped_canaries, &state).await;
+                }
             }
         }
     }
@@ -408,10 +423,51 @@ pub async fn run_ransomware_guard(
     Ok(())
 }
 
+async fn reconcile_canaries(
+    canaries: &CanarySet,
+    tripped_canaries: &mut HashSet<PathBuf>,
+    state: &ServiceState,
+) {
+    for path in canaries.deployed_files() {
+        if tripped_canaries.contains(path) {
+            continue;
+        }
+        let intact = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            && std::fs::read(path).is_ok_and(|bytes| bytes == CANARY_PAYLOAD);
+        if !intact {
+            tripped_canaries.insert(path.clone());
+            record_canary_trip(path, "tampered or removed (reconciled)", state).await;
+        }
+    }
+}
+
+async fn record_canary_trip(path: &Path, action: &str, state: &ServiceState) {
+    let sec_event = SecurityEvent {
+        id: Uuid::new_v4(),
+        kind: EventKind::RansomwareCanaryTripped,
+        severity: AlertSeverity::Critical,
+        summary: format!(
+            "Ransomware canary `{}` was {action}; activating host isolation",
+            path.display()
+        ),
+        target: path.display().to_string(),
+        rule_name: Some("ransomware_canary".to_owned()),
+        occurred_at: Timestamp::now(),
+        process: None,
+    };
+    let _ = state.store.insert_event(&sec_event);
+    if state.nftables_enabled {
+        let _ = state.set_isolation(true).await;
+    } else {
+        warn!("canary tripped while nftables is disabled; skipping host isolation");
+    }
+}
+
 async fn handle_fs_event(
     event: &Event,
     canaries: &CanarySet,
     tracker: &mut RansomwareBurstTracker,
+    tripped_canaries: &mut HashSet<PathBuf>,
     state: &ServiceState,
 ) {
     let is_write = matches!(
@@ -436,25 +492,8 @@ async fn handle_fs_event(
             } else {
                 "modified"
             };
-            let sec_event = SecurityEvent {
-                id: Uuid::new_v4(),
-                kind: EventKind::RansomwareCanaryTripped,
-                severity: AlertSeverity::Critical,
-                summary: format!(
-                    "Ransomware canary `{}` was {action}; activating host isolation",
-                    path.display()
-                ),
-                target: path.display().to_string(),
-                rule_name: Some("ransomware_canary".to_owned()),
-                occurred_at: Timestamp::now(),
-                process: None,
-            };
-            let _ = state.store.insert_event(&sec_event);
-            if state.nftables_enabled {
-                let _ = state.set_isolation(true).await;
-            } else {
-                warn!("canary tripped while nftables is disabled; skipping host isolation");
-            }
+            tripped_canaries.insert(path.clone());
+            record_canary_trip(path, action, state).await;
             return;
         }
     }
