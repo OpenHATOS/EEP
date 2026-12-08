@@ -248,7 +248,7 @@ impl ServiceState {
             Some(hex_key) if !hex_key.trim().is_empty() => {
                 let verifying_key = parse_verifying_key_hex(hex_key)?;
                 let fs = FeedStore::new(config.data_dir.join("feeds"), verifying_key);
-                match fs.load_last_known_good(&existing_rules) {
+                match fs.load_last_known_good(&existing_rules, &store) {
                     Ok(Some((loaded_index, meta))) => {
                         info!(
                             version = meta.active_version,
@@ -775,13 +775,12 @@ async fn post_feed_bundle(
         ));
     };
 
-    let custom_rules = state
-        .store
-        .list_rules()
-        .map_err(|e| ServiceError::Internal(e.to_string()))?;
-
     let (meta, feed_stats) = {
         let mut guard = state.threats.write().await;
+        let custom_rules = state
+            .store
+            .list_rules()
+            .map_err(|e| ServiceError::Internal(e.to_string()))?;
         let meta = feed_store
             .apply_signed_bundle(
                 req.payload.as_bytes(),

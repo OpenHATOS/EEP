@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::feeds::{ThreatIndex, UrlHost, extract_url_host, normalize_fqdn, parse_ip_or_cidr};
@@ -179,17 +180,34 @@ impl FeedStore {
             return Err(err);
         }
 
-        let existing_meta = self.read_meta().ok().flatten();
-        if let Some(active) = existing_meta
-            .as_ref()
-            .filter(|m| bundle.version < m.active_version)
-        {
-            let err = FeedStoreError::VersionDowngrade {
-                incoming: bundle.version,
-                active: active.active_version,
-            };
-            record_rollback_event(store, &err.to_string(), &bundle.source);
-            return Err(err);
+        let existing_meta = match self.read_meta() {
+            Ok(meta) => meta,
+            Err(err) => {
+                record_rollback_event(store, &err.to_string(), &bundle.source);
+                return Err(err);
+            }
+        };
+        let incoming_sha256 = hex::encode(Sha256::digest(payload_bytes));
+        if let Some(active) = existing_meta.as_ref() {
+            if bundle.version < active.active_version {
+                let err = FeedStoreError::VersionDowngrade {
+                    incoming: bundle.version,
+                    active: active.active_version,
+                };
+                record_rollback_event(store, &err.to_string(), &bundle.source);
+                return Err(err);
+            }
+            if bundle.version == active.active_version {
+                if incoming_sha256 == active.sha256 {
+                    return Ok(active.clone());
+                }
+                let err = FeedStoreError::VersionDowngrade {
+                    incoming: bundle.version,
+                    active: active.active_version,
+                };
+                record_rollback_event(store, &err.to_string(), &bundle.source);
+                return Err(err);
+            }
         }
 
         let candidate = build_index_from_bundle(&bundle, custom_rules);
@@ -199,16 +217,13 @@ impl FeedStore {
         write_restricted(&json_path, payload_bytes)?;
         write_restricted(&sig_path, signature_hex.trim().as_bytes())?;
 
-        let previous_version = existing_meta
-            .as_ref()
-            .map(|m| m.active_version)
-            .filter(|&v| v != bundle.version);
+        let previous_version = existing_meta.as_ref().map(|m| m.active_version);
 
         let meta = FeedSnapshotMeta {
             active_version: bundle.version,
             previous_version,
             source: bundle.source,
-            sha256: hex::encode(Sha256::digest(payload_bytes)),
+            sha256: incoming_sha256,
             applied_at: Timestamp::now(),
         };
         self.write_meta_atomic(&meta)?;
@@ -221,26 +236,41 @@ impl FeedStore {
     /// Loads and re-verifies the active snapshot on startup, automatically falling back to
     /// `previous_version` if the active snapshot is missing, corrupted, or fails signature checks.
     ///
+    /// Records an [`EventKind::FeedRollback`] event when falling back to `previous_version`.
+    ///
     /// # Errors
     ///
     /// Returns [`FeedStoreError`] if metadata is unreadable or both active and fallback snapshots fail.
     pub fn load_last_known_good(
         &self,
         custom_rules: &[PolicyRule],
+        store: &Store,
     ) -> Result<Option<(ThreatIndex, FeedSnapshotMeta)>, FeedStoreError> {
         let Some(meta) = self.read_meta()? else {
             return Ok(None);
         };
 
-        if let Ok(index) = self.load_verified_version(meta.active_version, custom_rules) {
-            return Ok(Some((index, meta)));
-        }
+        let active_err = match self.load_verified_version(meta.active_version, custom_rules) {
+            Ok(index) => return Ok(Some((index, meta))),
+            Err(err) => err,
+        };
 
         let Some(prev_ver) = meta.previous_version else {
-            return Err(FeedStoreError::NoRollbackSnapshot);
+            return Err(active_err);
         };
         let index = self.load_verified_version(prev_ver, custom_rules)?;
-        let repaired_meta = self.repair_meta_for_version(prev_ver, &meta.source)?;
+        record_rollback_event(
+            store,
+            &format!(
+                "Startup feed verification failed for v{} ({active_err}); rolled back to v{prev_ver}",
+                meta.active_version
+            ),
+            &meta.source,
+        );
+        let repaired_meta = self.build_repaired_meta_for_version(prev_ver, &meta.source)?;
+        if let Err(err) = self.write_meta_atomic(&repaired_meta) {
+            warn!(error = %err, version = prev_ver, "failed to persist repaired feed metadata; continuing with verified fallback");
+        }
         Ok(Some((index, repaired_meta)))
     }
 
@@ -298,20 +328,28 @@ impl FeedStore {
         Ok(build_index_from_bundle(&bundle, custom_rules))
     }
 
-    fn repair_meta_for_version(
+    fn build_repaired_meta_for_version(
         &self,
         version: u64,
         source: &str,
     ) -> Result<FeedSnapshotMeta, FeedStoreError> {
         let (json_path, _) = self.snapshot_paths(version);
         let payload = std::fs::read(&json_path)?;
-        let meta = FeedSnapshotMeta {
+        Ok(FeedSnapshotMeta {
             active_version: version,
             previous_version: None,
             source: source.to_owned(),
             sha256: hex::encode(Sha256::digest(&payload)),
             applied_at: Timestamp::now(),
-        };
+        })
+    }
+
+    fn repair_meta_for_version(
+        &self,
+        version: u64,
+        source: &str,
+    ) -> Result<FeedSnapshotMeta, FeedStoreError> {
+        let meta = self.build_repaired_meta_for_version(version, source)?;
         self.write_meta_atomic(&meta)?;
         Ok(meta)
     }
@@ -546,6 +584,12 @@ mod tests {
         assert_eq!(meta2.previous_version, Some(1));
         assert!(index.match_blocked_fqdn("c2-v2.eep.example").is_some());
 
+        // Re-submitting identical v2 is an idempotent no-op preserving previous_version.
+        let meta2_repeat = feed_store
+            .apply_signed_bundle(&v2_bytes, &v2_sig, &mut index, &[], &store)
+            .expect("identical v2 repeat should be no-op");
+        assert_eq!(meta2_repeat.previous_version, Some(1));
+
         // 5. Reject signed invalid payload (e.g., bad IP) and preserve v2 state.
         let bad_v3 = FeedBundle {
             version: 3,
@@ -573,11 +617,18 @@ mod tests {
         let (v2_disk_path, _) = feed_store.snapshot_paths(2);
         std::fs::write(v2_disk_path, b"corrupted").expect("corrupt v2 on disk");
         let (recovered, recovered_meta) = feed_store
-            .load_last_known_good(&[])
+            .load_last_known_good(&[], &store)
             .expect("load_last_known_good")
             .expect("snapshot present");
         assert_eq!(recovered_meta.active_version, 1);
         assert!(recovered.match_blocked_fqdn("c2-v1.eep.example").is_some());
         assert!(recovered.match_blocked_fqdn("c2-v2.eep.example").is_none());
+        let events_after = store.list_events(20).expect("list events after recovery");
+        assert!(
+            events_after
+                .iter()
+                .any(|e| e.kind == EventKind::FeedRollback
+                    && e.summary.contains("rolled back to v1"))
+        );
     }
 }
