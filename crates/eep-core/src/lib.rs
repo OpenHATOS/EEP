@@ -68,6 +68,9 @@ pub struct EngineHealth {
     /// Whether the kernel process execution & lineage telemetry monitor is active.
     #[serde(default)]
     pub process_monitor_active: bool,
+    /// Whether ransomware canary and entropy-burst protection is active.
+    #[serde(default)]
+    pub ransomware_guard_active: bool,
     /// Directories currently watched for downloaded files.
     pub watched_dirs: Vec<String>,
 }
@@ -206,6 +209,10 @@ pub enum EventKind {
     FeedRollback,
     /// A suspicious parent-child process execution chain or anomalous binary launch was observed.
     SuspiciousProcessChain,
+    /// A hidden ransomware canary decoy file was modified, renamed, or deleted.
+    RansomwareCanaryTripped,
+    /// Rapid high-entropy writes or mass renames indicative of ransomware encryption were detected.
+    RansomwareEntropyBurst,
 }
 
 /// Metadata for a single process observed by the runtime telemetry monitor.
@@ -467,6 +474,7 @@ mod tests {
                 dns_bypass_protection_active: true,
                 download_watcher_active: true,
                 process_monitor_active: true,
+                ransomware_guard_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

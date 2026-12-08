@@ -483,6 +483,7 @@ mod tests {
                 dns_bypass_protection_active: true,
                 download_watcher_active: true,
                 process_monitor_active: true,
+                ransomware_guard_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

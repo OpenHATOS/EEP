@@ -4,7 +4,7 @@ set -euo pipefail
 # Guest-side end-to-end functional test suite for OpenHATOS EEP on Fedora Workstation 45.
 # Executed strictly inside the ephemeral QEMU/KVM VM.
 
-echo "=== [1/10] Verify eep-service socket & status ==="
+echo "=== [1/11] Verify eep-service socket & status ==="
 for _ in $(seq 1 20); do
     if [[ -S /run/eep/eep.sock ]]; then
         break
@@ -29,7 +29,7 @@ assert s["engine_health"]["download_watcher_active"] is True, s
 print("Status OK:", s["hostname"], s["feed_stats"])
 '
 
-echo "=== [2/10] Verify Polkit policy & tamper protection ==="
+echo "=== [2/11] Verify Polkit policy & tamper protection ==="
 if ! command -v pkaction >/dev/null 2>&1 || ! command -v pkcheck >/dev/null 2>&1; then
     sudo dnf install -y -q polkit
 fi
@@ -59,7 +59,7 @@ for denied_cmd in \
 done
 echo "Polkit enforcement & /var/lib/eep tamper protection verified."
 
-echo "=== [3/10] Verify malicious IP blocking via nftables ==="
+echo "=== [3/11] Verify malicious IP blocking via nftables ==="
 NFT_BLOCKED="$(sudo nft list set inet eep blocked_ipv4)"
 grep -q "203.0.113.10" <<< "${NFT_BLOCKED}"
 if curl -sS --connect-timeout 2 http://203.0.113.10/ >/dev/null 2>&1; then
@@ -68,7 +68,7 @@ if curl -sS --connect-timeout 2 http://203.0.113.10/ >/dev/null 2>&1; then
 fi
 echo "Blocked IP 203.0.113.10 rejected as expected."
 
-echo "=== [4/10] Verify malicious FQDN blocking via local DNS filter ==="
+echo "=== [4/11] Verify malicious FQDN blocking via local DNS filter ==="
 if resolvectl query malware.eep.example >/dev/null 2>&1; then
     echo "FAIL: malware.eep.example resolved unexpectedly" >&2
     exit 1
@@ -84,7 +84,7 @@ print("FQDN block event recorded.")
     exit 1
 fi
 
-echo "=== [5/10] Verify DNS bypass protection (rogue DNS, DoT, DoH) ==="
+echo "=== [5/11] Verify DNS bypass protection (rogue DNS, DoT, DoH) ==="
 NFT_DOH="$(sudo nft list set inet eep blocked_doh_ipv4)"
 grep -q "1.1.1.1" <<< "${NFT_DOH}"
 if ! command -v dig >/dev/null 2>&1; then
@@ -111,7 +111,7 @@ assert s["engine_health"]["dns_bypass_protection_active"] is True, s
 '
 echo "DNS bypass protection verified (direct dig/DoH blocked, system DNS OK, toggle OK)."
 
-echo "=== [6/10] Verify custom URL rule blocking ==="
+echo "=== [6/11] Verify custom URL rule blocking ==="
 sudo eep-cli rules block url "http://dropper.eep.example/stage1.bin" --reason "vm-test"
 if resolvectl query dropper.eep.example >/dev/null 2>&1; then
     echo "FAIL: dropper.eep.example resolved unexpectedly" >&2
@@ -119,7 +119,7 @@ if resolvectl query dropper.eep.example >/dev/null 2>&1; then
 fi
 echo "Custom URL host dropper.eep.example blocked."
 
-echo "=== [7/10] Verify on-download file scanning & quarantine ==="
+echo "=== [7/11] Verify on-download file scanning & quarantine ==="
 mkdir -p "${HOME}/Downloads"
 SERVE_DIR="$(mktemp -d)"
 printf 'Benign Fedora Workstation document\n' > "${SERVE_DIR}/benign.txt"
@@ -149,14 +149,14 @@ print(entries[0]["id"])
 ')"
 echo "EICAR automatically quarantined with ID ${QUAR_ID}."
 
-echo "=== [8/10] Verify quarantine restore with SHA-256 allowlist ==="
+echo "=== [8/11] Verify quarantine restore with SHA-256 allowlist ==="
 sudo eep-cli quarantine restore "${QUAR_ID}"
 sleep 1
 test -f "${HOME}/Downloads/eicar.com"
 rm -f "${HOME}/Downloads/eicar.com" "${HOME}/Downloads/benign.txt"
 echo "Quarantine restore verified."
 
-echo "=== [9/10] Verify kernel process execution & lineage telemetry ==="
+echo "=== [9/11] Verify kernel process execution & lineage telemetry ==="
 if ! eep-cli status --json | python3 -c '
 import json, sys
 s = json.load(sys.stdin)
@@ -193,7 +193,49 @@ assert isinstance(procs, list) and len(procs) >= 1, procs
 print("Tracked active processes:", len(procs))
 '
 
-echo "=== [10/10] Verify clean service teardown (nftables + systemd-resolved) ==="
+echo "=== [10/11] Verify ransomware canary detection & automatic isolation ==="
+eep-cli status --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["engine_health"]["ransomware_guard_active"] is True, s
+'
+
+CANARY_FILE="$(ls -1A /home/eep/Documents/.eep-canary-* | head -n 1)"
+test -n "${CANARY_FILE}"
+CANARY_RC=0
+{
+    head -c 65536 /dev/urandom > "${CANARY_FILE}"
+    mv "${CANARY_FILE}" "${CANARY_FILE}.locked"
+    sleep 1.5
+
+    eep-cli events --json --limit 50 | python3 -c '
+import json, sys
+events = json.load(sys.stdin)
+matches = [
+    e for e in events
+    if e["kind"] == "ransomware_canary_tripped" and e["severity"] == "critical"
+]
+assert matches, f"missing ransomware_canary_tripped event in {events}"
+print("Ransomware canary event recorded:", matches[0]["summary"])
+'
+
+    eep-cli status --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["protection_status"] == "isolated", s
+print("Automatic host isolation verified after canary trip.")
+'
+} > /tmp/eep-canary-test.log 2>&1 || CANARY_RC=$?
+
+rm -f "${CANARY_FILE}.locked"
+sudo eep-cli unisolate >/dev/null 2>&1 || true
+cat /tmp/eep-canary-test.log
+rm -f /tmp/eep-canary-test.log
+if [[ "${CANARY_RC}" -ne 0 ]]; then
+    exit "${CANARY_RC}"
+fi
+
+echo "=== [11/11] Verify clean service teardown (nftables + systemd-resolved) ==="
 sudo systemctl stop eep-service.service
 sleep 0.5
 if sudo nft list table inet eep >/dev/null 2>&1; then

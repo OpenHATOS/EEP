@@ -118,6 +118,14 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_ENABLE_PROCESS_MONITOR", default_value_t = false)]
     pub enable_process_monitor: bool,
 
+    /// Enable ransomware canary decoy files and entropy-burst detection.
+    #[arg(long, env = "EEP_ENABLE_RANSOMWARE_GUARD", default_value_t = false)]
+    pub enable_ransomware_guard: bool,
+
+    /// Directories in which to deploy ransomware canaries (defaults to `/home/*/{Documents,Desktop}`).
+    #[arg(long = "canary-dir")]
+    pub canary_dirs: Vec<PathBuf>,
+
     /// Allow fetching live online threat feeds (Feodo Tracker, `URLhaus`).
     #[arg(long, env = "EEP_ENABLE_ONLINE_FEEDS", default_value_t = false)]
     pub enable_online_feeds: bool,
@@ -993,6 +1001,9 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
     // 4b. Start kernel process execution & lineage telemetry monitor if enabled.
     let proc_monitor_handle = start_process_monitor(&config, &state).await;
 
+    // 4c. Start ransomware canary & entropy-burst guard if enabled.
+    start_ransomware_guard(&config, &state, &shutdown_rx, &mut bg_tasks).await;
+
     // 5. Optional upstream API heartbeat loop (omitted in local-only mode).
     if state.api_client.is_some() {
         let sync_state = state.clone();
@@ -1066,6 +1077,40 @@ async fn start_process_monitor(
             None
         }
     }
+}
+
+async fn start_ransomware_guard(
+    config: &ServiceConfig,
+    state: &ServiceState,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+    bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    if !config.enable_ransomware_guard {
+        return;
+    }
+    let dirs = if config.canary_dirs.is_empty() {
+        detection::ransomware::discover_canary_dirs()
+    } else {
+        config.canary_dirs.clone()
+    };
+    let canaries = detection::ransomware::CanarySet::deploy(&dirs);
+    if canaries.watched_dirs().is_empty() {
+        warn!("no writable canary directories found; ransomware guard inactive");
+        return;
+    }
+    {
+        let mut guard = state.inner.write().await;
+        guard.engine_health.ransomware_guard_active = true;
+    }
+    let guard_state = state.clone();
+    let rx = shutdown_rx.clone();
+    bg_tasks.push(tokio::spawn(async move {
+        if let Err(err) =
+            detection::ransomware::run_ransomware_guard(canaries, guard_state, rx).await
+        {
+            warn!(error = %err, "ransomware guard stopped with error");
+        }
+    }));
 }
 
 fn parse_octal_mode(raw: &str) -> Result<u32, String> {
@@ -1142,6 +1187,8 @@ mod tests {
             upstream_dns: "1.1.1.1:53".parse().expect("valid upstream"),
             enable_watcher: false,
             enable_process_monitor: false,
+            enable_ransomware_guard: false,
+            canary_dirs: Vec::new(),
             enable_online_feeds: false,
             feed_public_key: None,
             api_url: None,

@@ -108,7 +108,7 @@ if [[ "${READY}" -ne 1 ]]; then
 fi
 
 echo "Deploying EEP binaries and test suite into VM..."
-ssh "${SSH_OPTS[@]}" eep@127.0.0.1 "mkdir -p /tmp/eep-bins"
+ssh "${SSH_OPTS[@]}" eep@127.0.0.1 "mkdir -p /tmp/eep-bins /home/eep/Documents /home/eep/Desktop"
 scp -q -i "${WORK_DIR}/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "${SSH_PORT}" \
     "${REPO_ROOT}/target/debug/eep-service" \
     "${REPO_ROOT}/target/debug/eep-cli" \

@@ -58,6 +58,8 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
         EventKind::FeedUpdated => ("Threat Feeds Updated", "software-update-available"),
         EventKind::FeedRollback => ("Threat Feed Rollback", "dialog-warning"),
         EventKind::SuspiciousProcessChain => ("Suspicious Process Chain", "dialog-warning"),
+        EventKind::RansomwareCanaryTripped => ("Ransomware Canary Tripped", "dialog-error"),
+        EventKind::RansomwareEntropyBurst => ("Ransomware Entropy Burst", "dialog-error"),
     };
 
     let urgency = NotificationUrgency::from(event.severity);
@@ -103,6 +105,8 @@ const fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::FeedUpdated => "feed_updated",
         EventKind::FeedRollback => "feed_rollback",
         EventKind::SuspiciousProcessChain => "suspicious_process_chain",
+        EventKind::RansomwareCanaryTripped => "ransomware_canary_tripped",
+        EventKind::RansomwareEntropyBurst => "ransomware_entropy_burst",
     }
 }
 
