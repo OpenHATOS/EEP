@@ -906,6 +906,7 @@ dependencies = [
  "ed25519-dalek",
  "eep-client",
  "eep-core",
+ "flate2",
  "hex",
  "ipnet",
  "jiff",

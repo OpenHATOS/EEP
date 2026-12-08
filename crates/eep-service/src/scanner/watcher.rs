@@ -11,8 +11,9 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::feeds::ThreatIndex;
-use crate::scanner::engine::scan_file;
+use crate::scanner::engine::scan_file_with_yara;
 use crate::scanner::quarantine::quarantine_file;
+use crate::scanner::yara::YaraRuleSet;
 use crate::store::Store;
 
 /// Temporary file extensions created by browsers while downloads are still in progress.
@@ -58,6 +59,7 @@ pub async fn run_download_watcher(
     watch_dirs: Vec<PathBuf>,
     quarantine_dir: PathBuf,
     threats: Arc<RwLock<ThreatIndex>>,
+    yara_rules: Arc<YaraRuleSet>,
     store: Store,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), notify::Error> {
@@ -111,9 +113,11 @@ pub async fn run_download_watcher(
                 }
 
                 let snapshot = threats.read().await.clone();
+                let yara = Arc::clone(&yara_rules);
                 let scan_path = path.clone();
-                let report = tokio::task::spawn_blocking(move || scan_file(&scan_path, &snapshot))
-                    .await;
+                let report =
+                    tokio::task::spawn_blocking(move || scan_file_with_yara(&scan_path, &snapshot, &yara))
+                        .await;
 
                 match report {
                     Ok(Ok(report)) => {
