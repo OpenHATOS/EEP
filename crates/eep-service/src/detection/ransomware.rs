@@ -6,14 +6,14 @@
 //! ransomware encryption early and trigger `nftables` host isolation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eep_core::{AlertSeverity, EventKind, SecurityEvent};
 use jiff::Timestamp;
-use notify::event::{AccessKind, AccessMode, ModifyKind};
+use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Event, EventKind as NotifyEventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -61,6 +61,10 @@ pub fn shannon_entropy(bytes: &[u8]) -> f64 {
 /// Computes Shannon entropy of up to `MAX_ENTROPY_SAMPLE_BYTES` from `path`.
 #[must_use]
 pub fn file_entropy(path: &Path) -> Option<f64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let mut buf = vec![0_u8; MAX_ENTROPY_SAMPLE_BYTES];
     let n = file.read(&mut buf).ok()?;
@@ -120,7 +124,8 @@ impl CanarySet {
         let mut deployed_files = Vec::new();
 
         for dir in dirs {
-            if !dir.is_dir() {
+            let is_real_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+            if !is_real_dir {
                 continue;
             }
             let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
@@ -130,21 +135,28 @@ impl CanarySet {
                 let short = token.get(..8).unwrap_or("00000000");
                 let filename = format!(".eep-canary-{short}.{ext}");
                 let path = dir.join(&filename);
-                if std::fs::write(&path, CANARY_PAYLOAD).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-                        if let Ok(dir_meta) = std::fs::metadata(dir) {
-                            let _ = chown(&path, Some(dir_meta.uid()), Some(dir_meta.gid()));
-                        }
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
-                    }
-                    canary_paths.insert(path.clone());
-                    canary_paths.insert(canonical_dir.join(&filename));
-                    deployed_files.push(path);
-                    placed_any = true;
+                let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path)
+                else {
+                    continue;
+                };
+                if file.write_all(CANARY_PAYLOAD).is_err() {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
                 }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o644));
+                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                        && let Ok(dir_meta) = std::fs::metadata(dir)
+                    {
+                        let _ = chown(&path, Some(dir_meta.uid()), Some(dir_meta.gid()));
+                    }
+                }
+                canary_paths.insert(path.clone());
+                canary_paths.insert(canonical_dir.join(&filename));
+                deployed_files.push(path);
+                placed_any = true;
             }
             if placed_any {
                 watched_dirs.push(dir.clone());
@@ -268,7 +280,7 @@ impl RansomwareBurstTracker {
             .last_baseline_entropy
             .is_some_and(|prev| entropy - prev >= delta_thresh && entropy >= 6.0);
 
-        if !is_high {
+        if !is_high && !has_large_delta {
             state.last_baseline_entropy = Some(match state.last_baseline_entropy {
                 Some(prev) => (prev * 0.7) + (entropy * 0.3),
                 None => entropy,
@@ -436,7 +448,11 @@ async fn handle_fs_event(
                 process: None,
             };
             let _ = state.store.insert_event(&sec_event);
-            let _ = state.set_isolation(true).await;
+            if state.nftables_enabled {
+                let _ = state.set_isolation(true).await;
+            } else {
+                warn!("canary tripped while nftables is disabled; skipping host isolation");
+            }
             return;
         }
     }
@@ -449,9 +465,18 @@ async fn handle_fs_event(
     };
     let now = Instant::now();
 
-    let alert_summary = if is_rename {
+    let is_close_write = matches!(
+        event.kind,
+        NotifyEventKind::Access(AccessKind::Close(AccessMode::Write))
+    );
+    let is_counted_rename = matches!(
+        event.kind,
+        NotifyEventKind::Modify(ModifyKind::Name(RenameMode::From | RenameMode::Both))
+    );
+
+    let alert_summary = if is_counted_rename {
         tracker.record_rename(dir, now)
-    } else if is_write && let Some(entropy) = file_entropy(path) {
+    } else if is_close_write && let Some(entropy) = file_entropy(path) {
         tracker.record_write(dir, entropy, now)
     } else {
         None
@@ -469,7 +494,11 @@ async fn handle_fs_event(
             process: None,
         };
         let _ = state.store.insert_event(&sec_event);
-        let _ = state.set_isolation(true).await;
+        if state.nftables_enabled {
+            let _ = state.set_isolation(true).await;
+        } else {
+            warn!("entropy burst detected while nftables is disabled; skipping host isolation");
+        }
     }
 }
 

@@ -228,11 +228,16 @@ print("Automatic host isolation verified after canary trip.")
 } > /tmp/eep-canary-test.log 2>&1 || CANARY_RC=$?
 
 rm -f "${CANARY_FILE}.locked"
-sudo eep-cli unisolate >/dev/null 2>&1 || true
+UNISOLATE_RC=0
+sudo eep-cli unisolate >/dev/null 2>&1 || UNISOLATE_RC=$?
 cat /tmp/eep-canary-test.log
 rm -f /tmp/eep-canary-test.log
 if [[ "${CANARY_RC}" -ne 0 ]]; then
     exit "${CANARY_RC}"
+fi
+if [[ "${UNISOLATE_RC}" -ne 0 ]]; then
+    echo "FAIL: failed to disable host isolation after canary test" >&2
+    exit "${UNISOLATE_RC}"
 fi
 
 echo "=== [11/11] Verify clean service teardown (nftables + systemd-resolved) ==="
