@@ -159,7 +159,13 @@ impl std::fmt::Debug for FanotifyHandle {
 
 impl FanotifyHandle {
     /// Signals the `fanotify` event loop to exit and waits for the worker thread to finish.
-    pub fn shutdown(mut self) {
+    pub fn shutdown(self) {
+        drop(self);
+    }
+}
+
+impl Drop for FanotifyHandle {
+    fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -233,11 +239,26 @@ mod linux_impl {
     use crate::scanner::yara::YaraRuleSet;
     use crate::store::Store;
 
-    struct ActiveFlagGuard(Arc<AtomicBool>);
+    struct FanotifyCleanupGuard {
+        active_flag: Arc<AtomicBool>,
+        fanotify: Arc<Fanotify>,
+    }
 
-    impl Drop for ActiveFlagGuard {
+    impl Drop for FanotifyCleanupGuard {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::Relaxed);
+            let _ = self.fanotify.mark(
+                MarkFlags::FAN_MARK_FLUSH | MarkFlags::FAN_MARK_FILESYSTEM,
+                MaskFlags::empty(),
+                None::<i32>,
+                None::<&Path>,
+            );
+            let _ = self.fanotify.mark(
+                MarkFlags::FAN_MARK_FLUSH | MarkFlags::FAN_MARK_MOUNT,
+                MaskFlags::empty(),
+                None::<i32>,
+                None::<&Path>,
+            );
+            self.active_flag.store(false, Ordering::Relaxed);
         }
     }
 
@@ -267,12 +288,76 @@ mod linux_impl {
         )
         .map_err(|err| FanotifyError::InitFailed(err.to_string()))?;
 
+        let canonical_dirs = mark_watch_directories(&fanotify, watch_dirs)?;
+
+        if canonical_dirs.is_empty() {
+            return Err(FanotifyError::InitFailed(
+                "no accessible watch directories could be marked".to_owned(),
+            ));
+        }
+
+        let fanotify = Arc::new(fanotify);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_worker = Arc::clone(&shutdown);
+        active_flag.store(true, Ordering::Relaxed);
+        let active_guard_flag = Arc::clone(active_flag);
+        let fanotify_guard = Arc::clone(&fanotify);
+
+        let thread = std::thread::Builder::new()
+            .name("eep-fanotify".to_owned())
+            .spawn(move || {
+                let _cleanup_guard = FanotifyCleanupGuard {
+                    active_flag: active_guard_flag,
+                    fanotify: fanotify_guard,
+                };
+                run_event_loop(
+                    &fanotify,
+                    &canonical_dirs,
+                    policy,
+                    &threats,
+                    &yara_rules,
+                    &store,
+                    &policy_gen,
+                    &runtime_handle,
+                    &shutdown_worker,
+                );
+            })
+            .map_err(|err| {
+                active_flag.store(false, Ordering::Relaxed);
+                FanotifyError::InitFailed(err.to_string())
+            })?;
+
+        Ok(FanotifyHandle {
+            shutdown,
+            thread: Some(thread),
+        })
+    }
+
+    fn mark_watch_directories(
+        fanotify: &Fanotify,
+        watch_dirs: Vec<PathBuf>,
+    ) -> Result<Vec<PathBuf>, FanotifyError> {
         let mut canonical_dirs = Vec::new();
         let mut marked_devs = HashSet::new();
         for dir in watch_dirs {
+            let Ok(link_meta) = std::fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
+                warn!(dir = %dir.display(), "skipping symlink or non-directory fanotify watch target");
+                continue;
+            }
             let Ok(canon) = std::fs::canonicalize(&dir) else {
                 continue;
             };
+            if canon != dir {
+                warn!(
+                    dir = %dir.display(),
+                    canonical = %canon.display(),
+                    "skipping watch directory whose canonical path traverses symlinks"
+                );
+                continue;
+            }
             let Ok(meta) = std::fs::metadata(&canon) else {
                 continue;
             };
@@ -310,44 +395,7 @@ mod linux_impl {
             info!(dir = %canon.display(), "fanotify FAN_OPEN_EXEC_PERM enabled");
             canonical_dirs.push(canon);
         }
-
-        if canonical_dirs.is_empty() {
-            return Err(FanotifyError::InitFailed(
-                "no accessible watch directories could be marked".to_owned(),
-            ));
-        }
-
-        let fanotify = Arc::new(fanotify);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_worker = Arc::clone(&shutdown);
-        active_flag.store(true, Ordering::Relaxed);
-        let active_guard_flag = Arc::clone(active_flag);
-
-        let thread = std::thread::Builder::new()
-            .name("eep-fanotify".to_owned())
-            .spawn(move || {
-                let _active_guard = ActiveFlagGuard(active_guard_flag);
-                run_event_loop(
-                    &fanotify,
-                    &canonical_dirs,
-                    policy,
-                    &threats,
-                    &yara_rules,
-                    &store,
-                    &policy_gen,
-                    &runtime_handle,
-                    &shutdown_worker,
-                );
-            })
-            .map_err(|err| {
-                active_flag.store(false, Ordering::Relaxed);
-                FanotifyError::InitFailed(err.to_string())
-            })?;
-
-        Ok(FanotifyHandle {
-            shutdown,
-            thread: Some(thread),
-        })
+        Ok(canonical_dirs)
     }
 
     #[expect(
@@ -473,7 +521,14 @@ mod linux_impl {
         if let Ok(mut guard) = cache.lock()
             && let Some(cached) = guard.get(&cache_key).cloned()
         {
-            respond_and_record(fanotify, &event, &resolved_path, &cached, store);
+            respond_and_record(
+                fanotify,
+                &event,
+                &resolved_path,
+                &cached,
+                store,
+                runtime_handle,
+            );
             return;
         }
 
@@ -485,15 +540,17 @@ mod linux_impl {
         let threats_c = Arc::clone(threats);
         let yara_c = Arc::clone(yara_rules);
         let store_c = store.clone();
+        let handle_c = runtime_handle.clone();
         let file_size = meta.len();
         let deadline = tokio::time::Instant::now() + policy.timeout;
 
         runtime_handle.spawn(async move {
             let timed = tokio::time::timeout_at(deadline, async {
-                let _permit = slots_c.acquire().await.ok()?;
+                let permit = slots_c.acquire_owned().await.ok()?;
                 let threats_snapshot = threats_c.read().await.clone();
                 let scan_path = resolved_path.clone();
                 let scan_res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     scan_reader_with_yara(file, file_size, &scan_path, &threats_snapshot, &yara_c)
                 })
                 .await
@@ -508,7 +565,14 @@ mod linux_impl {
             if cacheable && let Ok(mut guard) = cache_c.lock() {
                 guard.insert(cache_key, decision.clone());
             }
-            respond_and_record(&fanotify_c, &event, &resolved_path, &decision, &store_c);
+            respond_and_record(
+                &fanotify_c,
+                &event,
+                &resolved_path,
+                &decision,
+                &store_c,
+                &handle_c,
+            );
         });
     }
 
@@ -518,6 +582,7 @@ mod linux_impl {
         resolved_path: &Path,
         decision: &FanotifyDecision,
         store: &Store,
+        runtime_handle: &tokio::runtime::Handle,
     ) {
         let Some(fd) = event.fd() else {
             return;
@@ -544,9 +609,13 @@ mod linux_impl {
                 occurred_at: Timestamp::now(),
                 process: None,
             };
-            if let Err(err) = store.insert_event(&security_event) {
-                warn!(error = %err, "failed to persist fanotify execution_blocked event");
-            }
+            let store_c = store.clone();
+            let path_display = resolved_path.display().to_string();
+            runtime_handle.spawn_blocking(move || {
+                if let Err(err) = store_c.insert_event(&security_event) {
+                    warn!(error = %err, path = %path_display, "failed to persist fanotify execution_blocked event");
+                }
+            });
             debug!(pid = event.pid(), path = %resolved_path.display(), "denied execution via fanotify");
         }
     }

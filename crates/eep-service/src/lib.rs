@@ -932,8 +932,8 @@ async fn post_feeds_update(
             guard.stats()
         }
     };
-    state.sync_nftables().await;
     state.policy_generation.fetch_add(1, Ordering::Relaxed);
+    state.sync_nftables().await;
 
     let event = SecurityEvent {
         id: Uuid::new_v4(),
