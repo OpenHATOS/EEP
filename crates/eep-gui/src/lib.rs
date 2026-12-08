@@ -481,17 +481,11 @@ pub async fn run_notifier(socket_path: String) -> Result<(), String> {
 
     let mut tracker = EventTracker::default();
     let mut limiter = NotificationRateLimiter::default();
-    let mut event_cursor = match client.list_events(50).await {
-        Ok(initial_events) => {
-            let cursor = initial_events.first().map_or_else(
-                || jiff::Timestamp::now().to_string(),
-                |e| e.occurred_at.to_string(),
-            );
-            tracker.seed(&initial_events);
-            cursor
-        }
-        Err(_) => jiff::Timestamp::now().to_string(),
-    };
+    let mut event_cursor: Option<u64> = client
+        .list_events_feed(None, 1)
+        .await
+        .ok()
+        .map(|page| page.next_cursor);
 
     let mut ticker = tokio::time::interval(Duration::from_secs(3));
     loop {
@@ -512,19 +506,22 @@ pub async fn run_notifier(socket_path: String) -> Result<(), String> {
             }
         }
 
+        let Some(mut cursor) = event_cursor else {
+            if let Ok(page) = client.list_events_feed(None, 1).await {
+                event_cursor = Some(page.next_cursor);
+            }
+            continue;
+        };
+
         for _ in 0..MAX_PAGES_PER_TICK {
-            let Ok(events) = client
-                .list_events_since(&event_cursor, EVENT_PAGE_SIZE)
-                .await
-            else {
+            let Ok(page) = client.list_events_feed(Some(cursor), EVENT_PAGE_SIZE).await else {
                 break;
             };
-            let page_len = events.len();
-            let last_ts = events.last().map(|e| e.occurred_at.to_string());
-            let unseen = tracker.collect_new(&events);
-            let unseen_empty = unseen.is_empty();
+            let page_len = page.events.len();
+            let next_cursor = page.next_cursor;
+            event_cursor = Some(next_cursor);
 
-            for ev in unseen {
+            for ev in tracker.collect_new_chronological(&page.events) {
                 if limiter.should_notify(&ev, Instant::now()) {
                     let notif = map_event_to_notification(&ev);
                     if let Err(err) = send_dbus_notification(&notif).await {
@@ -533,18 +530,10 @@ pub async fn run_notifier(socket_path: String) -> Result<(), String> {
                 }
             }
 
-            let advanced = match last_ts {
-                Some(ts) => {
-                    let changed = ts != event_cursor;
-                    event_cursor = ts;
-                    changed
-                }
-                None => false,
-            };
-
-            if page_len < EVENT_PAGE_SIZE || (unseen_empty && !advanced) {
+            if page_len < EVENT_PAGE_SIZE || next_cursor == cursor {
                 break;
             }
+            cursor = next_cursor;
         }
     }
 }

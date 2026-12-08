@@ -205,10 +205,24 @@ impl EventTracker {
         }
     }
 
-    /// Returns newly observed events in chronological (oldest-first) order.
+    /// Returns newly observed events in chronological (oldest-first) order from a newest-first
+    /// slice (such as `/api/v1/events`).
     pub fn collect_new(&mut self, events: &[SecurityEvent]) -> Vec<SecurityEvent> {
         let mut fresh = Vec::new();
         for ev in events.iter().rev() {
+            if !self.seen_set.contains(&ev.id) {
+                self.record(ev.id);
+                fresh.push(ev.clone());
+            }
+        }
+        fresh
+    }
+
+    /// Returns newly observed events in chronological (oldest-first) order from an already
+    /// oldest-first slice (such as `/api/v1/events/feed`).
+    pub fn collect_new_chronological(&mut self, events: &[SecurityEvent]) -> Vec<SecurityEvent> {
+        let mut fresh = Vec::new();
+        for ev in events {
             if !self.seen_set.contains(&ev.id) {
                 self.record(ev.id);
                 fresh.push(ev.clone());
@@ -380,5 +394,15 @@ mod tests {
         assert_eq!(fresh.len(), 2);
         assert_eq!(fresh[0].id, newer1.id);
         assert_eq!(fresh[1].id, newer2.id);
+
+        // Chronological feed input: [newer1, newer2, newer3]
+        let newer3 = sample_event(
+            EventKind::NetworkFqdnBlocked,
+            AlertSeverity::High,
+            "bad.test",
+        );
+        let fresh_feed = tracker.collect_new_chronological(&[newer1, newer2, newer3.clone()]);
+        assert_eq!(fresh_feed.len(), 1);
+        assert_eq!(fresh_feed[0].id, newer3.id);
     }
 }

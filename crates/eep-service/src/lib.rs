@@ -28,9 +28,9 @@ use eep_client::ApiClient;
 use eep_core::{
     AlertSeverity, CreateRuleRequest, DEFAULT_DATA_DIR, DEFAULT_DNS_LISTEN_ADDR,
     DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest, EndpointHeartbeat, EngineHealth,
-    EventKind, FeedStats, IsolationRequest, PolicyRule, ProblemDetails, ProtectionStatus,
-    QuarantineEntry, RestoreRequest, RuleAction, RuleKind, ScanReport, ScanRequest, ScanVerdict,
-    SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
+    EventKind, EventPage, FeedStats, IsolationRequest, PolicyRule, ProblemDetails,
+    ProtectionStatus, QuarantineEntry, RestoreRequest, RuleAction, RuleKind, ScanReport,
+    ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -486,8 +486,14 @@ impl ServiceState {
 struct EventsQuery {
     #[serde(default = "default_event_limit")]
     limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventFeedQuery {
     #[serde(default)]
-    since: Option<String>,
+    after: Option<u64>,
+    #[serde(default = "default_event_limit")]
+    limit: usize,
 }
 
 const fn default_event_limit() -> usize {
@@ -511,6 +517,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/api/v1/isolation", post(post_isolation))
         .route("/api/v1/network/dns-bypass", post(post_dns_bypass))
         .route("/api/v1/events", get(get_events))
+        .route("/api/v1/events/feed", get(get_events_feed))
         .route("/api/v1/quarantine", get(get_quarantine))
         .route("/api/v1/quarantine/{id}/restore", post(post_restore))
         .route("/api/v1/quarantine/{id}", delete(delete_quarantine))
@@ -565,17 +572,29 @@ async fn get_events(
     State(state): State<ServiceState>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Json<Vec<SecurityEvent>>, ServiceError> {
-    let events = match query
-        .since
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(since) => state.store.list_events_since(since, query.limit),
-        None => state.store.list_events(query.limit),
+    let events = state
+        .store
+        .list_events(query.limit)
+        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+    Ok(Json(events))
+}
+
+async fn get_events_feed(
+    State(state): State<ServiceState>,
+    Query(query): Query<EventFeedQuery>,
+) -> Result<Json<EventPage>, ServiceError> {
+    let page = match query.after {
+        Some(after) => state.store.list_events_after(after, query.limit),
+        None => Ok(EventPage {
+            events: Vec::new(),
+            next_cursor: state
+                .store
+                .latest_event_cursor()
+                .map_err(|e| ServiceError::Internal(e.to_string()))?,
+        }),
     }
     .map_err(|e| ServiceError::Internal(e.to_string()))?;
-    Ok(Json(events))
+    Ok(Json(page))
 }
 
 async fn get_quarantine(
