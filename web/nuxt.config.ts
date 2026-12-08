@@ -1,6 +1,7 @@
 // Static Nuxt 3 site configured to consume the eep-api Web API.
 export default defineNuxtConfig({
   compatibilityDate: '2025-03-01',
+  telemetry: false,
   devtools: { enabled: false },
   ssr: false,
   nitro: {

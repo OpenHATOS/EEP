@@ -18,7 +18,7 @@ rustc-ice-*.txt
 web/node_modules/
 web/.nuxt/
 web/.output/
-web/dist/
+web/dist
 web/.nitro/
 web/.cache/
 web/.env
