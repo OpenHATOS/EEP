@@ -8,9 +8,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use eep_core::{
-    CreateRuleRequest, EndpointHeartbeat, EndpointRecord, FeedStats, FleetStatus, IsolationRequest,
-    PolicyRule, QuarantineEntry, RestoreRequest, ScanReport, ScanRequest, SecurityEvent,
-    ServiceStatus,
+    CreateRuleRequest, DnsBypassProtectionRequest, EndpointHeartbeat, EndpointRecord, FeedStats,
+    FleetStatus, IsolationRequest, PolicyRule, QuarantineEntry, RestoreRequest, ScanReport,
+    ScanRequest, SecurityEvent, ServiceStatus,
 };
 use thiserror::Error;
 use url::Url;
@@ -199,6 +199,25 @@ impl LocalServiceClient {
             .http
             .post(self.endpoint("api/v1/isolation")?)
             .json(&IsolationRequest { isolated })
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Enables or disables `nftables` DNS bypass protection (rogue DNS, `DoT`, and `DoH` blocking).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or rejects the request.
+    pub async fn set_dns_bypass_protection(
+        &self,
+        enabled: bool,
+    ) -> Result<ServiceStatus, ClientError> {
+        let response = self
+            .http
+            .post(self.endpoint("api/v1/network/dns-bypass")?)
+            .json(&DnsBypassProtectionRequest { enabled })
             .send()
             .await?;
         let response = check_status(response).await?;

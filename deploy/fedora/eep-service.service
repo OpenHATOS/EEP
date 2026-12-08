@@ -9,6 +9,7 @@ ExecStart=/usr/local/bin/eep-service \
     --socket /run/eep/eep.sock \
     --data-dir /var/lib/eep \
     --enable-nftables \
+    --block-dns-bypass \
     --enable-dns-filter \
     --manage-resolved \
     --enable-watcher

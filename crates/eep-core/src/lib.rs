@@ -51,11 +51,18 @@ pub enum AlertSeverity {
 
 /// Health status of local protection subsystems inside `eep-service`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent boolean health flags for local protection subsystems"
+)]
 pub struct EngineHealth {
     /// Whether the `nftables` IP/CIDR blocking engine is active.
     pub nftables_active: bool,
     /// Whether the local DNS FQDN filter is active.
     pub dns_filter_active: bool,
+    /// Whether `nftables` DNS bypass protection (rogue DNS, `DoT`, and `DoH` blocking) is active.
+    #[serde(default)]
+    pub dns_bypass_protection_active: bool,
     /// Whether the on-download file watcher is active.
     pub download_watcher_active: bool,
     /// Directories currently watched for downloaded files.
@@ -343,6 +350,13 @@ pub struct IsolationRequest {
     pub isolated: bool,
 }
 
+/// Request payload to toggle DNS bypass protection (rogue DNS, `DoT`, and `DoH` blocking) on `eep-service`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsBypassProtectionRequest {
+    /// `true` to block direct outbound DNS/`DoT`/`DoH` egress; `false` to disable bypass blocking.
+    pub enabled: bool,
+}
+
 /// RFC 9457 Problem Details payload for structured HTTP API errors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProblemDetails {
@@ -385,6 +399,7 @@ mod tests {
             engine_health: EngineHealth {
                 nftables_active: true,
                 dns_filter_active: true,
+                dns_bypass_protection_active: true,
                 download_watcher_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },

@@ -49,6 +49,8 @@ pub enum Message {
     UpdateFeeds,
     /// Toggle host network isolation on `eep-service`.
     ToggleIsolation,
+    /// Toggle `nftables` DNS bypass protection on `eep-service`.
+    ToggleDnsBypass,
     /// Restore a quarantined file (allowlisting its SHA-256).
     RestoreQuarantine(Uuid),
     /// Permanently delete a quarantined file.
@@ -138,6 +140,19 @@ impl AppModel {
                 self.start_refresh(move |client| async move {
                     let _ = client
                         .set_isolation(target_isolated)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
+                })
+            }
+            Message::ToggleDnsBypass => {
+                let target_enabled = self
+                    .status
+                    .as_ref()
+                    .is_none_or(|s| !s.engine_health.dns_bypass_protection_active);
+                self.start_refresh(move |client| async move {
+                    let _ = client
+                        .set_dns_bypass_protection(target_enabled)
                         .await
                         .map_err(|e| e.to_string())?;
                     Ok(())
@@ -280,6 +295,11 @@ impl AppModel {
         } else {
             "Isolate Host"
         };
+        let dns_bypass_label = if status.engine_health.dns_bypass_protection_active {
+            "Disable DNS Bypass Protection"
+        } else {
+            "Enable DNS Bypass Protection"
+        };
 
         column![
             text(format!("Hostname: {}", status.hostname)),
@@ -295,6 +315,14 @@ impl AppModel {
             text(format!(
                 "Local DNS FQDN Filter: {}",
                 if status.engine_health.dns_filter_active {
+                    "Active"
+                } else {
+                    "Inactive"
+                }
+            )),
+            text(format!(
+                "DNS Bypass Protection: {}",
+                if status.engine_health.dns_bypass_protection_active {
                     "Active"
                 } else {
                     "Inactive"
@@ -318,6 +346,7 @@ impl AppModel {
             row![
                 button("Update Feeds").on_press(Message::UpdateFeeds),
                 button(isolate_label).on_press(Message::ToggleIsolation),
+                button(dns_bypass_label).on_press(Message::ToggleDnsBypass),
             ]
             .spacing(12),
         ]

@@ -19,6 +19,40 @@ const FEODO_IP_FEED_URL: &str = "https://feodotracker.abuse.ch/downloads/ipblock
 /// Public abuse.ch `URLhaus` active malicious URLs feed (plain text, one URL per line).
 const URLHAUS_TEXT_FEED_URL: &str = "https://urlhaus.abuse.ch/downloads/text_online/";
 
+/// Curated public DNS-over-HTTPS (`DoH`) IPv4 endpoints blocked when DNS bypass protection is active.
+const PUBLIC_DOH_IPV4: &[&str] = &[
+    "1.0.0.1/32",         // Cloudflare
+    "1.1.1.1/32",         // Cloudflare
+    "8.8.4.4/32",         // Google
+    "8.8.8.8/32",         // Google
+    "9.9.9.9/32",         // Quad9
+    "45.90.28.0/24",      // NextDNS
+    "45.90.30.0/24",      // NextDNS
+    "94.140.14.14/32",    // AdGuard
+    "94.140.15.15/32",    // AdGuard
+    "149.112.112.112/32", // Quad9
+    "194.242.2.2/32",     // Mullvad
+    "208.67.220.220/32",  // OpenDNS
+    "208.67.222.222/32",  // OpenDNS
+];
+
+/// Curated public DNS-over-HTTPS (`DoH`) IPv6 endpoints blocked when DNS bypass protection is active.
+const PUBLIC_DOH_IPV6: &[&str] = &[
+    "2001:4860:4860::8844/128", // Google
+    "2001:4860:4860::8888/128", // Google
+    "2606:4700:4700::1001/128", // Cloudflare
+    "2606:4700:4700::1111/128", // Cloudflare
+    "2620:fe::9/128",           // Quad9
+    "2620:fe::fe/128",          // Quad9
+    "2620:119:35::35/128",      // OpenDNS
+    "2620:119:53::53/128",      // OpenDNS
+    "2a07:a8c0::/32",           // NextDNS
+    "2a07:a8c1::/32",           // NextDNS
+    "2a07:e340::2/128",         // Mullvad
+    "2a10:50c0::ad1:ff/128",    // AdGuard
+    "2a10:50c0::ad2:ff/128",    // AdGuard
+];
+
 /// In-memory threat indicator index combining feeds and custom local policy rules.
 #[derive(Debug, Clone, Default)]
 pub struct ThreatIndex {
@@ -291,6 +325,40 @@ impl ThreatIndex {
         nets
     }
 
+    /// Returns curated public `DoH` IPv4 endpoints not explicitly allowlisted by custom IP rules.
+    #[must_use]
+    pub fn effective_blocked_doh_ipv4(&self) -> Vec<Ipv4Net> {
+        let mut nets: Vec<Ipv4Net> = PUBLIC_DOH_IPV4
+            .iter()
+            .filter_map(|raw| raw.parse::<Ipv4Net>().ok())
+            .filter(|net| {
+                !self
+                    .custom_allow_ipv4
+                    .iter()
+                    .any(|allow| allow == net || allow.contains(net))
+            })
+            .collect();
+        nets.sort();
+        nets
+    }
+
+    /// Returns curated public `DoH` IPv6 endpoints not explicitly allowlisted by custom IP rules.
+    #[must_use]
+    pub fn effective_blocked_doh_ipv6(&self) -> Vec<Ipv6Net> {
+        let mut nets: Vec<Ipv6Net> = PUBLIC_DOH_IPV6
+            .iter()
+            .filter_map(|raw| raw.parse::<Ipv6Net>().ok())
+            .filter(|net| {
+                !self
+                    .custom_allow_ipv6
+                    .iter()
+                    .any(|allow| allow == net || allow.contains(net))
+            })
+            .collect();
+        nets.sort();
+        nets
+    }
+
     /// Checks whether a queried FQDN (or any of its parent domains) is blocked.
     /// Returns the matching rule/feed source name if blocked.
     #[must_use]
@@ -464,5 +532,45 @@ https://198.51.100.42:8443/stage2
                 .effective_blocked_ipv4()
                 .contains(&"198.51.100.42/32".parse().expect("valid net"))
         );
+    }
+
+    #[test]
+    fn curated_doh_lists_respect_custom_ip_allowlist() {
+        let mut index = ThreatIndex::default();
+        let cf_v4: Ipv4Net = "1.1.1.1/32".parse().expect("valid v4");
+        let google_v4: Ipv4Net = "8.8.8.8/32".parse().expect("valid v4");
+        let cf_v6: Ipv6Net = "2606:4700:4700::1111/128".parse().expect("valid v6");
+
+        let v4_list = index.effective_blocked_doh_ipv4();
+        let v6_list = index.effective_blocked_doh_ipv6();
+        assert!(v4_list.contains(&cf_v4));
+        assert!(v4_list.contains(&google_v4));
+        assert!(v6_list.contains(&cf_v6));
+
+        let allow_rules = vec![
+            PolicyRule {
+                id: Uuid::new_v4(),
+                kind: RuleKind::Ip,
+                value: "1.1.1.0/24".to_owned(),
+                action: RuleAction::Allow,
+                reason: Some("allow cloudflare doh".to_owned()),
+                created_at: Timestamp::now(),
+            },
+            PolicyRule {
+                id: Uuid::new_v4(),
+                kind: RuleKind::Ip,
+                value: "2606:4700:4700::1111/128".to_owned(),
+                action: RuleAction::Allow,
+                reason: Some("allow cloudflare doh v6".to_owned()),
+                created_at: Timestamp::now(),
+            },
+        ];
+        index.apply_custom_rules(&allow_rules);
+
+        let v4_filtered = index.effective_blocked_doh_ipv4();
+        let v6_filtered = index.effective_blocked_doh_ipv6();
+        assert!(!v4_filtered.contains(&cf_v4));
+        assert!(v4_filtered.contains(&google_v4));
+        assert!(!v6_filtered.contains(&cf_v6));
     }
 }
