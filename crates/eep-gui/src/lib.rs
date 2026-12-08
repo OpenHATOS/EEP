@@ -479,6 +479,7 @@ pub async fn run_notifier(socket_path: String) -> Result<(), String> {
         }
     };
 
+    let startup_time = std::time::SystemTime::now();
     let mut tracker = EventTracker::default();
     let mut limiter = NotificationRateLimiter::default();
     let mut event_cursor: Option<u64> = client
@@ -508,6 +509,18 @@ pub async fn run_notifier(socket_path: String) -> Result<(), String> {
 
         let Some(mut cursor) = event_cursor else {
             if let Ok(page) = client.list_events_feed(None, 1).await {
+                if let Ok(recent) = client.list_events(100).await {
+                    for ev in tracker.collect_new(&recent) {
+                        if std::time::SystemTime::from(ev.occurred_at) >= startup_time
+                            && limiter.should_notify(&ev, Instant::now())
+                        {
+                            let notif = map_event_to_notification(&ev);
+                            if let Err(err) = send_dbus_notification(&notif).await {
+                                warn!(error = %err, "failed to dispatch desktop notification");
+                            }
+                        }
+                    }
+                }
                 event_cursor = Some(page.next_cursor);
             }
             continue;
