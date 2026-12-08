@@ -154,6 +154,7 @@ impl IntoResponse for ServiceError {
 pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     threats: Arc<RwLock<ThreatIndex>>,
+    nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
     store: Store,
     quarantine_dir: PathBuf,
     nftables_enabled: bool,
@@ -234,6 +235,7 @@ impl ServiceState {
                 last_sync_at: None,
             })),
             threats: Arc::new(RwLock::new(threats)),
+            nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             store,
             quarantine_dir,
             nftables_enabled: config.enable_nftables,
@@ -270,9 +272,14 @@ impl ServiceState {
 
     /// Synchronizes `nftables` sets with the current [`ThreatIndex`] and isolation state.
     pub async fn sync_nftables(&self) {
+        let _ = self.sync_nftables_inner().await;
+    }
+
+    async fn sync_nftables_inner(&self) -> Result<(), nftables::NftError> {
         if !self.nftables_enabled {
-            return;
+            return Ok(());
         }
+        let _sync_guard = self.nftables_sync_lock.lock().await;
         let (isolated, dns_bypass_enabled) = {
             let guard = self.inner.read().await;
             (
@@ -305,12 +312,12 @@ impl ServiceState {
                     dns_bypass = dns_bypass_enabled,
                     "applied nftables ruleset"
                 );
+                Ok(())
             }
             Err(err) => {
-                let mut guard = self.inner.write().await;
-                guard.engine_health.nftables_active = false;
-                guard.engine_health.dns_bypass_protection_active = false;
+                self.inner.write().await.engine_health.nftables_active = false;
                 warn!(error = %err, "failed to apply nftables ruleset");
+                Err(err)
             }
         }
     }
@@ -368,7 +375,8 @@ impl ServiceState {
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError::BadRequest`] if `enabled` is `true` while `nftables` is disabled.
+    /// Returns [`ServiceError::BadRequest`] if `enabled` is `true` while `nftables` is disabled,
+    /// or [`ServiceError::Internal`] if applying the updated `nftables` ruleset fails.
     pub async fn set_dns_bypass_protection(
         &self,
         enabled: bool,
@@ -378,8 +386,16 @@ impl ServiceState {
                 "cannot enable DNS bypass protection when nftables is disabled".to_owned(),
             ));
         }
-        self.inner.write().await.dns_bypass_protection = enabled;
-        self.sync_nftables().await;
+        let prev = {
+            let mut guard = self.inner.write().await;
+            let prev = guard.dns_bypass_protection;
+            guard.dns_bypass_protection = enabled;
+            prev
+        };
+        if let Err(err) = self.sync_nftables_inner().await {
+            self.inner.write().await.dns_bypass_protection = prev;
+            return Err(ServiceError::Internal(err.to_string()));
+        }
         Ok(self.status().await)
     }
 

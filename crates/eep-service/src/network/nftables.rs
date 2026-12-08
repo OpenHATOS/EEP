@@ -110,6 +110,19 @@ pub fn render_ruleset(
              oifname \"lo\" accept\n",
     );
 
+    if let Some(cfg) = dns_bypass {
+        let uid = cfg.exempt_uid;
+        let _ = write!(
+            script,
+            "        meta skuid != {uid} udp dport {{ 53, 853 }} counter reject with icmpx type admin-prohibited\n\
+             meta skuid != {uid} tcp dport {{ 53, 853 }} counter reject with tcp reset\n\
+             meta skuid != {uid} ip daddr @blocked_doh_ipv4 tcp dport 443 counter reject with tcp reset\n\
+             meta skuid != {uid} ip daddr @blocked_doh_ipv4 udp dport 443 counter reject with icmp type admin-prohibited\n\
+             meta skuid != {uid} ip6 daddr @blocked_doh_ipv6 tcp dport 443 counter reject with tcp reset\n\
+             meta skuid != {uid} ip6 daddr @blocked_doh_ipv6 udp dport 443 counter reject with icmpv6 type admin-prohibited\n"
+        );
+    }
+
     if isolated {
         // In host isolation mode, drop all non-loopback outbound traffic.
         script.push_str("        ct state established,related accept\n");
@@ -119,18 +132,6 @@ pub fn render_ruleset(
             "        ip daddr @blocked_ipv4 counter reject with icmp type admin-prohibited\n\
              ip6 daddr @blocked_ipv6 counter reject with icmpv6 type admin-prohibited\n",
         );
-        if let Some(cfg) = dns_bypass {
-            let uid = cfg.exempt_uid;
-            let _ = write!(
-                script,
-                "        meta skuid != {uid} udp dport {{ 53, 853 }} counter reject with icmpx type admin-prohibited\n\
-                 meta skuid != {uid} tcp dport {{ 53, 853 }} counter reject with tcp reset\n\
-                 meta skuid != {uid} ip daddr @blocked_doh_ipv4 tcp dport 443 counter reject with tcp reset\n\
-                 meta skuid != {uid} ip daddr @blocked_doh_ipv4 udp dport 443 counter reject with icmp type admin-prohibited\n\
-                 meta skuid != {uid} ip6 daddr @blocked_doh_ipv6 tcp dport 443 counter reject with tcp reset\n\
-                 meta skuid != {uid} ip6 daddr @blocked_doh_ipv6 udp dport 443 counter reject with icmpv6 type admin-prohibited\n"
-            );
-        }
     }
 
     script.push_str("    }\n}\n");
@@ -243,5 +244,22 @@ mod tests {
 
         assert_eq!(parse_euid_from_proc_status("Name:\tbad\n"), None);
         assert_eq!(parse_euid_from_proc_status("Uid:\t1000\n"), None);
+    }
+
+    #[test]
+    fn renders_dns_bypass_before_isolation_established_rule() {
+        let bypass = DnsBypassConfig {
+            exempt_uid: 987,
+            doh_ipv4: vec!["1.1.1.1/32".parse().expect("valid v4")],
+            doh_ipv6: Vec::new(),
+        };
+        let script = render_ruleset(&[], &[], true, Some(&bypass));
+        let bypass_pos = script
+            .find("meta skuid != 987")
+            .expect("dns bypass rule present");
+        let established_pos = script
+            .find("ct state established,related accept")
+            .expect("established rule present");
+        assert!(bypass_pos < established_pos);
     }
 }
