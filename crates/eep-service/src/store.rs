@@ -1,0 +1,406 @@
+//! Local SQLite persistence for security events, quarantine entries, and custom policy rules.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use eep_core::{
+    AlertSeverity, EventKind, PolicyRule, QuarantineEntry, RuleAction, RuleKind, SecurityEvent,
+};
+use rusqlite::{Connection, params};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Errors returned by the local SQLite store.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// Underlying SQLite error.
+    #[error("database error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    /// Invalid persisted enum or timestamp value.
+    #[error("corrupted database record: {0}")]
+    CorruptRecord(String),
+    /// Internal mutex poisoning error.
+    #[error("database lock poisoned")]
+    LockPoisoned,
+}
+
+/// Thread-safe handle to the local SQLite database.
+#[derive(Debug, Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    /// Opens or creates the SQLite database at `path` and runs schema initialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the database cannot be opened or migrated.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    /// Opens an ephemeral in-memory SQLite database (for unit tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if SQLite initialization fails.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                target TEXT NOT NULL,
+                rule_name TEXT,
+                occurred_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC);
+
+            CREATE TABLE IF NOT EXISTS quarantine (
+                id TEXT PRIMARY KEY,
+                original_path TEXT NOT NULL,
+                quarantine_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                rule_name TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                quarantined_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rules (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                value TEXT NOT NULL,
+                action TEXT NOT NULL,
+                reason TEXT,
+                created_at TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Persists a [`SecurityEvent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the insert fails.
+    pub fn insert_event(&self, event: &SecurityEvent) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let kind = serde_json::to_string(&event.kind)
+            .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+        let severity = serde_json::to_string(&event.severity)
+            .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event.id.to_string(),
+                kind,
+                severity,
+                event.summary,
+                event.target,
+                event.rule_name,
+                event.occurred_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the most recent security events up to `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding fails.
+    pub fn list_events(&self, limit: usize) -> Result<Vec<SecurityEvent>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, severity, summary, target, rule_name, occurred_at
+             FROM events
+             ORDER BY occurred_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], |row| {
+            let id_str: String = row.get(0)?;
+            let kind_str: String = row.get(1)?;
+            let sev_str: String = row.get(2)?;
+            let summary: String = row.get(3)?;
+            let target: String = row.get(4)?;
+            let rule_name: Option<String> = row.get(5)?;
+            let ts_str: String = row.get(6)?;
+            Ok((
+                id_str, kind_str, sev_str, summary, target, rule_name, ts_str,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id_str, kind_str, sev_str, summary, target, rule_name, ts_str) = row?;
+            let id =
+                Uuid::parse_str(&id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+            let kind: EventKind = serde_json::from_str(&kind_str)
+                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+            let severity: AlertSeverity = serde_json::from_str(&sev_str)
+                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+            let occurred_at = DateTime::parse_from_rfc3339(&ts_str)
+                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?
+                .with_timezone(&Utc);
+            out.push(SecurityEvent {
+                id,
+                kind,
+                severity,
+                summary,
+                target,
+                rule_name,
+                occurred_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Persists a [`QuarantineEntry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the insert fails.
+    pub fn insert_quarantine(&self, entry: &QuarantineEntry) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let size_i64 = i64::try_from(entry.file_size).unwrap_or(i64::MAX);
+        conn.execute(
+            "INSERT INTO quarantine (id, original_path, quarantine_path, sha256, rule_name, file_size, quarantined_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                entry.id.to_string(),
+                entry.original_path,
+                entry.quarantine_path,
+                entry.sha256,
+                entry.rule_name,
+                size_i64,
+                entry.quarantined_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all quarantine records ordered newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying fails.
+    pub fn list_quarantine(&self) -> Result<Vec<QuarantineEntry>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, original_path, quarantine_path, sha256, rule_name, file_size, quarantined_at
+             FROM quarantine
+             ORDER BY quarantined_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id_str: String = row.get(0)?;
+            let original_path: String = row.get(1)?;
+            let quarantine_path: String = row.get(2)?;
+            let sha256: String = row.get(3)?;
+            let rule_name: String = row.get(4)?;
+            let file_size: i64 = row.get(5)?;
+            let ts_str: String = row.get(6)?;
+            Ok((
+                id_str,
+                original_path,
+                quarantine_path,
+                sha256,
+                rule_name,
+                file_size,
+                ts_str,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id_str, original_path, quarantine_path, sha256, rule_name, file_size, ts_str) =
+                row?;
+            let id =
+                Uuid::parse_str(&id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+            let quarantined_at = DateTime::parse_from_rfc3339(&ts_str)
+                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?
+                .with_timezone(&Utc);
+            out.push(QuarantineEntry {
+                id,
+                original_path,
+                quarantine_path,
+                sha256,
+                rule_name,
+                file_size: u64::try_from(file_size).unwrap_or(0),
+                quarantined_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Retrieves a single quarantine entry by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying fails.
+    pub fn get_quarantine(&self, id: Uuid) -> Result<Option<QuarantineEntry>, StoreError> {
+        let entries = self.list_quarantine()?;
+        Ok(entries.into_iter().find(|e| e.id == id))
+    }
+
+    /// Deletes a quarantine record by ID. Returns `true` if a row was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if deletion fails.
+    pub fn delete_quarantine(&self, id: Uuid) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let affected = conn.execute(
+            "DELETE FROM quarantine WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Persists a custom [`PolicyRule`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if insertion fails.
+    pub fn insert_rule(&self, rule: &PolicyRule) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let kind = serde_json::to_string(&rule.kind)
+            .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+        let action = serde_json::to_string(&rule.action)
+            .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO rules (id, kind, value, action, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                rule.id.to_string(),
+                kind,
+                rule.value,
+                action,
+                rule.reason,
+                rule.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all custom policy rules ordered newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying fails.
+    pub fn list_rules(&self) -> Result<Vec<PolicyRule>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, value, action, reason, created_at
+             FROM rules
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id_str: String = row.get(0)?;
+            let kind_str: String = row.get(1)?;
+            let value: String = row.get(2)?;
+            let action_str: String = row.get(3)?;
+            let reason: Option<String> = row.get(4)?;
+            let ts_str: String = row.get(5)?;
+            Ok((id_str, kind_str, value, action_str, reason, ts_str))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id_str, kind_str, value, action_str, reason, ts_str) = row?;
+            let id =
+                Uuid::parse_str(&id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+            let kind: RuleKind = serde_json::from_str(&kind_str)
+                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+            let action: RuleAction = serde_json::from_str(&action_str)
+                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+            let created_at = DateTime::parse_from_rfc3339(&ts_str)
+                .map_err(|e| StoreError::CorruptRecord(e.to_string()))?
+                .with_timezone(&Utc);
+            out.push(PolicyRule {
+                id,
+                kind,
+                value,
+                action,
+                reason,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Deletes a custom policy rule by ID. Returns `true` if removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if deletion fails.
+    pub fn delete_rule(&self, id: Uuid) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let affected = conn.execute("DELETE FROM rules WHERE id = ?1", params![id.to_string()])?;
+        Ok(affected > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_quarantine_and_rules_round_trip() {
+        let store = Store::open_in_memory().expect("in-memory sqlite");
+
+        let event = SecurityEvent {
+            id: Uuid::new_v4(),
+            kind: EventKind::NetworkFqdnBlocked,
+            severity: AlertSeverity::High,
+            summary: "Blocked malicious domain".to_owned(),
+            target: "malware.test.invalid".to_owned(),
+            rule_name: Some("baseline_feed".to_owned()),
+            occurred_at: Utc::now(),
+        };
+        store.insert_event(&event).expect("insert event");
+        let events = store.list_events(10).expect("list events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].target, "malware.test.invalid");
+
+        let rule = PolicyRule {
+            id: Uuid::new_v4(),
+            kind: RuleKind::Fqdn,
+            value: "bad.example".to_owned(),
+            action: RuleAction::Block,
+            reason: Some("test".to_owned()),
+            created_at: Utc::now(),
+        };
+        store.insert_rule(&rule).expect("insert rule");
+        assert_eq!(store.list_rules().expect("list rules").len(), 1);
+        assert!(store.delete_rule(rule.id).expect("delete rule"));
+        assert_eq!(store.list_rules().expect("list rules").len(), 0);
+    }
+}

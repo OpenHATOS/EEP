@@ -4,10 +4,20 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Default socket address for the local endpoint service daemon.
+/// Default Unix domain socket path for local IPC between CLI/GUI and `eep-service`.
+pub const DEFAULT_LOCAL_SOCKET_PATH: &str = "/run/eep/eep.sock";
+
+/// Default local data directory for `eep-service` (SQLite DB, quarantine vault, feeds).
+pub const DEFAULT_DATA_DIR: &str = "/var/lib/eep";
+
+/// Default local DNS filter listen address integrated with `systemd-resolved`
+/// (avoids `127.0.0.53` and `127.0.0.54`, which are both reserved by `systemd-resolved`).
+pub const DEFAULT_DNS_LISTEN_ADDR: &str = "127.0.0.55:53";
+
+/// Default loopback TCP address for `eep-service` when TCP mode is explicitly requested.
 pub const DEFAULT_LOCAL_SERVICE_ADDR: &str = "127.0.0.1:9443";
 
-/// Default base URL used by CLI and GUI clients to reach the local endpoint service.
+/// Default loopback HTTP base URL (used in dev/test fallback).
 pub const DEFAULT_LOCAL_SERVICE_URL: &str = "http://127.0.0.1:9443";
 
 /// Default socket address for the cloud/enterprise Web API server.
@@ -35,8 +45,34 @@ pub enum AlertSeverity {
     Medium,
     /// Confirmed malicious indicator or policy violation.
     High,
-    /// Active compromise or ransomware behavior.
+    /// Active compromise or malware detection.
     Critical,
+}
+
+/// Health status of local protection subsystems inside `eep-service`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineHealth {
+    /// Whether the `nftables` IP/CIDR blocking engine is active.
+    pub nftables_active: bool,
+    /// Whether the local DNS FQDN filter is active.
+    pub dns_filter_active: bool,
+    /// Whether the on-download file watcher is active.
+    pub download_watcher_active: bool,
+    /// Directories currently watched for downloaded files.
+    pub watched_dirs: Vec<String>,
+}
+
+/// Summary statistics for loaded threat intelligence indicators.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedStats {
+    /// Number of active blocked IP/CIDR entries.
+    pub blocked_ips: usize,
+    /// Number of active blocked FQDNs (including hosts extracted from URL feeds).
+    pub blocked_fqdns: usize,
+    /// Number of active malicious SHA-256 file hashes.
+    pub blocked_hashes: usize,
+    /// Timestamp of the most recent threat feed refresh.
+    pub last_updated_at: Option<DateTime<Utc>>,
 }
 
 /// Summary of an alert detected on an endpoint.
@@ -50,7 +86,7 @@ pub struct AlertSummary {
     pub severity: AlertSeverity,
     /// Timestamp when the alert was recorded.
     pub detected_at: DateTime<Utc>,
-    /// Detection source (e.g., `process_monitor`, `yara`, `canary`).
+    /// Detection source (e.g., `dns_filter`, `nftables`, `download_scanner`).
     pub source: String,
 }
 
@@ -67,6 +103,15 @@ pub struct ServiceStatus {
     pub version: String,
     /// Current protection posture.
     pub protection_status: ProtectionStatus,
+    /// Status of local protection subsystems.
+    #[serde(default)]
+    pub engine_health: EngineHealth,
+    /// Loaded threat intelligence counts.
+    #[serde(default)]
+    pub feed_stats: FeedStats,
+    /// Total files currently held in the quarantine vault.
+    #[serde(default)]
+    pub quarantined_count: usize,
     /// Whether an upstream Web API is configured and reachable.
     pub api_connected: bool,
     /// Configured upstream Web API base URL, if any.
@@ -75,6 +120,165 @@ pub struct ServiceStatus {
     pub last_sync_at: Option<DateTime<Utc>>,
     /// Active local alerts.
     pub active_alerts: Vec<AlertSummary>,
+}
+
+/// Type of indicator targeted by a local policy rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    /// IPv4/IPv6 address or CIDR range.
+    Ip,
+    /// Fully qualified domain name (matches exact domain and subdomains).
+    Fqdn,
+    /// Full URL (its host/IP is extracted for network blocking).
+    Url,
+    /// Hex-encoded SHA-256 file digest.
+    Sha256,
+}
+
+/// Enforcement action for a local policy rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    /// Block access or quarantine matching artifacts.
+    Block,
+    /// Explicitly allow, overriding threat-feed blocks.
+    Allow,
+}
+
+/// Persisted local policy rule configured by the user or administrator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyRule {
+    /// Unique rule identifier.
+    pub id: Uuid,
+    /// Indicator type.
+    pub kind: RuleKind,
+    /// Normalized indicator value.
+    pub value: String,
+    /// Enforcement action.
+    pub action: RuleAction,
+    /// Optional human-readable justification.
+    pub reason: Option<String>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Request payload to create a new local policy rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateRuleRequest {
+    /// Indicator type.
+    pub kind: RuleKind,
+    /// Raw indicator value (IP/CIDR, FQDN, URL, or SHA-256).
+    pub value: String,
+    /// Enforcement action.
+    pub action: RuleAction,
+    /// Optional human-readable reason.
+    pub reason: Option<String>,
+}
+
+/// Category of security event recorded in the local SQLite log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// Outbound connection to a blocked IP/CIDR was blocked.
+    NetworkIpBlocked,
+    /// DNS query for a blocked FQDN/URL host was sinkholed.
+    NetworkFqdnBlocked,
+    /// A scanned file matched a known malware signature or hash.
+    FileMalicious,
+    /// A malicious file was moved into the quarantine vault.
+    FileQuarantined,
+    /// A quarantined file was restored by an operator.
+    FileRestored,
+    /// Threat intelligence feeds were refreshed.
+    FeedUpdated,
+}
+
+/// Persisted security event displayed in `eep-cli` and `eep-gui`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityEvent {
+    /// Unique event identifier.
+    pub id: Uuid,
+    /// Event category.
+    pub kind: EventKind,
+    /// Severity classification.
+    pub severity: AlertSeverity,
+    /// Human-readable description.
+    pub summary: String,
+    /// Target indicator (IP, FQDN, or file path).
+    pub target: String,
+    /// Matching rule or feed name, if applicable.
+    pub rule_name: Option<String>,
+    /// Timestamp when the event occurred.
+    pub occurred_at: DateTime<Utc>,
+}
+
+/// Metadata for a file stored inside the local quarantine vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineEntry {
+    /// Unique quarantine record identifier.
+    pub id: Uuid,
+    /// Original filesystem path prior to quarantine.
+    pub original_path: String,
+    /// Path inside the quarantine vault.
+    pub quarantine_path: String,
+    /// Hex-encoded SHA-256 digest of the quarantined file.
+    pub sha256: String,
+    /// Signature or rule that triggered quarantine.
+    pub rule_name: String,
+    /// File size in bytes.
+    pub file_size: u64,
+    /// Timestamp when the file was quarantined.
+    pub quarantined_at: DateTime<Utc>,
+}
+
+/// Request payload to scan a file on demand via `eep-service`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanRequest {
+    /// Absolute path to the file to scan.
+    pub path: String,
+    /// Whether to automatically quarantine the file if detected as malicious.
+    #[serde(default)]
+    pub quarantine_if_malicious: bool,
+}
+
+/// Outcome of scanning a single file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanVerdict {
+    /// File did not match any known malicious hash or signature.
+    Clean,
+    /// File matched a malicious hash or signature.
+    Malicious,
+}
+
+/// Detailed result returned by the file scanner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanReport {
+    /// Path of the scanned file.
+    pub path: String,
+    /// Hex-encoded SHA-256 digest of the file.
+    pub sha256: String,
+    /// Size of the file in bytes.
+    pub file_size: u64,
+    /// Detection verdict.
+    pub verdict: ScanVerdict,
+    /// Matching rule or hash source when malicious.
+    pub rule_name: Option<String>,
+    /// Quarantine record ID if the file was moved to quarantine.
+    pub quarantined_id: Option<Uuid>,
+}
+
+/// Request payload when restoring a file from quarantine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreRequest {
+    /// If `true`, add the file's SHA-256 digest to the local allowlist to prevent re-quarantine.
+    #[serde(default = "default_true")]
+    pub allowlist_hash: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Heartbeat payload sent from `eep-service` to `eep-api` when upstream sync is configured.
@@ -174,10 +378,23 @@ mod tests {
     fn service_status_round_trips_json() {
         let status = ServiceStatus {
             endpoint_id: Uuid::new_v4(),
-            hostname: "workstation-01".to_owned(),
+            hostname: "fedora-workstation".to_owned(),
             os: "linux".to_owned(),
             version: "0.1.0".to_owned(),
             protection_status: ProtectionStatus::Protected,
+            engine_health: EngineHealth {
+                nftables_active: true,
+                dns_filter_active: true,
+                download_watcher_active: true,
+                watched_dirs: vec!["/home/user/Downloads".to_owned()],
+            },
+            feed_stats: FeedStats {
+                blocked_ips: 100,
+                blocked_fqdns: 500,
+                blocked_hashes: 250,
+                last_updated_at: Some(Utc::now()),
+            },
+            quarantined_count: 1,
             api_connected: false,
             api_url: None,
             last_sync_at: None,

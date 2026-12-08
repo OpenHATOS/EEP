@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OpenHATOS EEP
+Comment=Local Enterprise Endpoint Protection Console
+Exec=/usr/local/bin/eep-gui
+Terminal=false
+Categories=System;Security;
+Keywords=security;endpoint;antivirus;firewall;

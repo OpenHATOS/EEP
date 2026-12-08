@@ -1,24 +1,38 @@
 //! Local endpoint protection service daemon (`eep-service`).
 //!
-//! Exposes a local control API for `eep-cli` and `eep-gui`, and optionally synchronizes
-//! heartbeats with `eep-api` when an upstream API URL is configured.
+//! Runs locally on Fedora Workstation (no cloud API required), exposing a Unix domain socket
+//! control API for `eep-cli` and `eep-gui`, while enforcing:
+//! - Malicious IP/CIDR blocking via `nftables` (`table inet eep`)
+//! - Malicious FQDN & URL-host blocking via a local DNS filter (`systemd-resolved`)
+//! - On-download file scanning (`inotify`) and restricted quarantine vault
+
+pub mod feeds;
+pub mod network;
+pub mod scanner;
+pub mod store;
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use eep_client::ApiClient;
 use eep_core::{
-    DEFAULT_LOCAL_SERVICE_ADDR, EndpointHeartbeat, IsolationRequest, ProtectionStatus,
+    AlertSeverity, CreateRuleRequest, DEFAULT_DATA_DIR, DEFAULT_DNS_LISTEN_ADDR,
+    DEFAULT_LOCAL_SOCKET_PATH, EndpointHeartbeat, EngineHealth, EventKind, FeedStats,
+    IsolationRequest, PolicyRule, ProblemDetails, ProtectionStatus, QuarantineEntry,
+    RestoreRequest, RuleAction, RuleKind, ScanReport, ScanRequest, ScanVerdict, SecurityEvent,
     ServiceStatus,
 };
-use tokio::sync::RwLock;
+use serde::Deserialize;
+use tokio::sync::{RwLock, watch};
 use tower::ServiceBuilder;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -26,15 +40,66 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::feeds::{ThreatIndex, extract_url_host, normalize_fqdn, parse_ip_or_cidr};
+use crate::network::{dns, nftables};
+use crate::scanner::engine::scan_file;
+use crate::scanner::quarantine::{QuarantineError, delete_entry, quarantine_file, restore_entry};
+use crate::scanner::watcher::{discover_download_dirs, run_download_watcher};
+use crate::store::Store;
+
 /// Command-line and environment configuration for `eep-service`.
 #[derive(Debug, Clone, Parser)]
 #[command(version, about = "OpenHATOS EEP local endpoint service daemon")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI feature flags for optional local protection engines"
+)]
 pub struct ServiceConfig {
-    /// Local address to bind for CLI and GUI communication.
-    #[arg(long, env = "EEP_SERVICE_LISTEN", default_value = DEFAULT_LOCAL_SERVICE_ADDR)]
-    pub listen: SocketAddr,
+    /// Unix domain socket path for local CLI/GUI IPC.
+    #[arg(long, env = "EEP_SOCKET_PATH", default_value = DEFAULT_LOCAL_SOCKET_PATH)]
+    pub socket: PathBuf,
 
-    /// Optional upstream Web API base URL (e.g., `https://eep-api.example.com`).
+    /// Optional loopback TCP listen address (if set, listens on TCP instead of Unix socket).
+    #[arg(long, env = "EEP_SERVICE_LISTEN")]
+    pub listen: Option<SocketAddr>,
+
+    /// Data directory for SQLite DB and quarantine vault.
+    #[arg(long, env = "EEP_DATA_DIR", default_value = DEFAULT_DATA_DIR)]
+    pub data_dir: PathBuf,
+
+    /// Directories to watch for newly downloaded files (auto-discovers `/home/*/Downloads` if empty).
+    #[arg(long = "watch-dir", env = "EEP_WATCH_DIRS", value_delimiter = ',')]
+    pub watch_dirs: Vec<PathBuf>,
+
+    /// Enable `nftables` outbound IP/CIDR blocking (`table inet eep`).
+    #[arg(long, env = "EEP_ENABLE_NFTABLES", default_value_t = false)]
+    pub enable_nftables: bool,
+
+    /// Enable local UDP DNS FQDN filter.
+    #[arg(long, env = "EEP_ENABLE_DNS_FILTER", default_value_t = false)]
+    pub enable_dns_filter: bool,
+
+    /// Automatically manage `/etc/systemd/resolved.conf.d/99-eep.conf` when DNS filter is enabled.
+    #[arg(long, env = "EEP_MANAGE_RESOLVED", default_value_t = false)]
+    pub manage_resolved: bool,
+
+    /// Local UDP address for the DNS filter.
+    #[arg(long, env = "EEP_DNS_LISTEN", default_value = DEFAULT_DNS_LISTEN_ADDR)]
+    pub dns_listen: SocketAddr,
+
+    /// Upstream DNS resolver used for allowed queries.
+    #[arg(long, env = "EEP_UPSTREAM_DNS", default_value = "1.1.1.1:53")]
+    pub upstream_dns: SocketAddr,
+
+    /// Enable on-download directory watcher and automatic quarantine.
+    #[arg(long, env = "EEP_ENABLE_WATCHER", default_value_t = true)]
+    pub enable_watcher: bool,
+
+    /// Allow fetching live online threat feeds (Feodo Tracker, `URLhaus`).
+    #[arg(long, env = "EEP_ENABLE_ONLINE_FEEDS", default_value_t = false)]
+    pub enable_online_feeds: bool,
+
+    /// Optional upstream Web API base URL (omitted in local-only mode).
     #[arg(long, env = "EEP_API_URL")]
     pub api_url: Option<String>,
 
@@ -47,10 +112,47 @@ pub struct ServiceConfig {
     pub hostname: Option<String>,
 }
 
+/// Structured RFC 9457 error response returned by `eep-service`.
+#[derive(Debug)]
+pub enum ServiceError {
+    /// Invalid client input.
+    BadRequest(String),
+    /// Requested resource does not exist.
+    NotFound(String),
+    /// Internal I/O or database failure.
+    Internal(String),
+}
+
+impl IntoResponse for ServiceError {
+    fn into_response(self) -> Response {
+        let (status, title, detail) = match self {
+            Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Bad Request", msg),
+            Self::NotFound(msg) => (StatusCode::NOT_FOUND, "Not Found", msg),
+            Self::Internal(msg) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                msg,
+            ),
+        };
+        let problem = ProblemDetails::new(status.as_u16(), title, detail);
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/problem+json")],
+            Json(problem),
+        )
+            .into_response()
+    }
+}
+
 /// Shared runtime state of the local endpoint service.
 #[derive(Debug, Clone)]
 pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
+    threats: Arc<RwLock<ThreatIndex>>,
+    store: Store,
+    quarantine_dir: PathBuf,
+    nftables_enabled: bool,
+    online_feeds_enabled: bool,
     api_client: Option<ApiClient>,
     api_url: Option<String>,
 }
@@ -61,6 +163,7 @@ struct InnerState {
     hostname: String,
     os: String,
     protection_status: ProtectionStatus,
+    engine_health: EngineHealth,
     api_connected: bool,
     last_sync_at: Option<DateTime<Utc>>,
 }
@@ -70,19 +173,48 @@ impl ServiceState {
     ///
     /// # Errors
     ///
-    /// Returns an error if `api_url` is provided but invalid.
-    pub fn from_config(config: &ServiceConfig) -> Result<Self, eep_client::ClientError> {
+    /// Returns an error if the database cannot be opened or `api_url` is invalid.
+    pub fn from_config(config: &ServiceConfig) -> Result<Self, Box<dyn std::error::Error>> {
         let api_client = match &config.api_url {
             Some(url) if !url.trim().is_empty() => Some(ApiClient::new(url)?),
             _ => None,
         };
 
+        let db_path = config.data_dir.join("eep.db");
+        let quarantine_dir = config.data_dir.join("quarantine");
+        let store = Store::open(&db_path)?;
+        Self::build(config, store, quarantine_dir, api_client)
+    }
+
+    /// Creates an in-memory state backed by an ephemeral SQLite store (for unit tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if SQLite initialization fails.
+    pub fn in_memory(
+        config: &ServiceConfig,
+        quarantine_dir: PathBuf,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let store = Store::open_in_memory()?;
+        Self::build(config, store, quarantine_dir, None)
+    }
+
+    fn build(
+        config: &ServiceConfig,
+        store: Store,
+        quarantine_dir: PathBuf,
+        api_client: Option<ApiClient>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let hostname = config
             .hostname
             .clone()
             .or_else(|| std::env::var("HOSTNAME").ok())
             .filter(|h| !h.trim().is_empty())
-            .unwrap_or_else(|| "local-endpoint".to_owned());
+            .unwrap_or_else(|| "fedora-workstation".to_owned());
+
+        let mut threats = ThreatIndex::with_baseline();
+        let existing_rules = store.list_rules()?;
+        threats.apply_custom_rules(&existing_rules);
 
         Ok(Self {
             inner: Arc::new(RwLock::new(InnerState {
@@ -90,9 +222,15 @@ impl ServiceState {
                 hostname,
                 os: std::env::consts::OS.to_owned(),
                 protection_status: ProtectionStatus::Protected,
+                engine_health: EngineHealth::default(),
                 api_connected: false,
                 last_sync_at: None,
             })),
+            threats: Arc::new(RwLock::new(threats)),
+            store,
+            quarantine_dir,
+            nftables_enabled: config.enable_nftables,
+            online_feeds_enabled: config.enable_online_feeds,
             api_client,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),
         })
@@ -101,16 +239,55 @@ impl ServiceState {
     /// Returns a snapshot of the current [`ServiceStatus`].
     pub async fn status(&self) -> ServiceStatus {
         let guard = self.inner.read().await;
+        let feed_stats = self.threats.read().await.stats();
+        let quarantined_count = self
+            .store
+            .list_quarantine()
+            .map_or(0, |entries| entries.len());
+
         ServiceStatus {
             endpoint_id: guard.endpoint_id,
             hostname: guard.hostname.clone(),
             os: guard.os.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             protection_status: guard.protection_status,
+            engine_health: guard.engine_health.clone(),
+            feed_stats,
+            quarantined_count,
             api_connected: guard.api_connected,
             api_url: self.api_url.clone(),
             last_sync_at: guard.last_sync_at,
             active_alerts: Vec::new(),
+        }
+    }
+
+    /// Synchronizes `nftables` sets with the current [`ThreatIndex`] and isolation state.
+    pub async fn sync_nftables(&self) {
+        if !self.nftables_enabled {
+            return;
+        }
+        let isolated = self.inner.read().await.protection_status == ProtectionStatus::Isolated;
+        let (v4, v6) = {
+            let guard = self.threats.read().await;
+            (
+                guard.effective_blocked_ipv4(),
+                guard.effective_blocked_ipv6(),
+            )
+        };
+        match nftables::apply_ruleset(&v4, &v6, isolated).await {
+            Ok(()) => {
+                self.inner.write().await.engine_health.nftables_active = true;
+                info!(
+                    ipv4_count = v4.len(),
+                    ipv6_count = v6.len(),
+                    isolated,
+                    "applied nftables ruleset"
+                );
+            }
+            Err(err) => {
+                self.inner.write().await.engine_health.nftables_active = false;
+                warn!(error = %err, "failed to apply nftables ruleset");
+            }
         }
     }
 
@@ -138,7 +315,6 @@ impl ServiceState {
                 let mut guard = self.inner.write().await;
                 guard.api_connected = true;
                 guard.last_sync_at = Some(Utc::now());
-                info!(endpoint_id = %guard.endpoint_id, "upstream API heartbeat succeeded");
             }
             Err(err) => {
                 let mut guard = self.inner.write().await;
@@ -150,7 +326,7 @@ impl ServiceState {
         self.status().await
     }
 
-    /// Updates the local host isolation posture.
+    /// Updates the local host isolation posture and re-applies `nftables`.
     pub async fn set_isolation(&self, isolated: bool) -> ServiceStatus {
         {
             let mut guard = self.inner.write().await;
@@ -160,8 +336,30 @@ impl ServiceState {
                 ProtectionStatus::Protected
             };
         }
+        self.sync_nftables().await;
         self.status().await
     }
+
+    /// Reloads custom policy rules from SQLite into [`ThreatIndex`] and re-applies `nftables`.
+    async fn reload_rules(&self) -> Result<(), ServiceError> {
+        let rules = self
+            .store
+            .list_rules()
+            .map_err(|e| ServiceError::Internal(e.to_string()))?;
+        self.threats.write().await.apply_custom_rules(&rules);
+        self.sync_nftables().await;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    #[serde(default = "default_event_limit")]
+    limit: usize,
+}
+
+const fn default_event_limit() -> usize {
+    50
 }
 
 /// Builds the Axum router for the local service daemon.
@@ -171,7 +369,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(15),
+            Duration::from_secs(30),
         ));
 
     Router::new()
@@ -179,6 +377,14 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/api/v1/status", get(get_status))
         .route("/api/v1/sync", post(post_sync))
         .route("/api/v1/isolation", post(post_isolation))
+        .route("/api/v1/events", get(get_events))
+        .route("/api/v1/quarantine", get(get_quarantine))
+        .route("/api/v1/quarantine/{id}/restore", post(post_restore))
+        .route("/api/v1/quarantine/{id}", delete(delete_quarantine))
+        .route("/api/v1/scan", post(post_scan))
+        .route("/api/v1/rules", get(get_rules).post(post_rule))
+        .route("/api/v1/rules/{id}", delete(delete_rule))
+        .route("/api/v1/feeds/update", post(post_feeds_update))
         .with_state(state)
         .layer(middleware)
 }
@@ -200,6 +406,226 @@ async fn post_isolation(
     Json(payload): Json<IsolationRequest>,
 ) -> Json<ServiceStatus> {
     Json(state.set_isolation(payload.isolated).await)
+}
+
+async fn get_events(
+    State(state): State<ServiceState>,
+    Query(query): Query<EventsQuery>,
+) -> Result<Json<Vec<SecurityEvent>>, ServiceError> {
+    let events = state
+        .store
+        .list_events(query.limit)
+        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+    Ok(Json(events))
+}
+
+async fn get_quarantine(
+    State(state): State<ServiceState>,
+) -> Result<Json<Vec<QuarantineEntry>>, ServiceError> {
+    let entries = state
+        .store
+        .list_quarantine()
+        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+    Ok(Json(entries))
+}
+
+async fn post_restore(
+    State(state): State<ServiceState>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(payload): Json<RestoreRequest>,
+) -> Result<Json<QuarantineEntry>, ServiceError> {
+    let existing = state
+        .store
+        .get_quarantine(id)
+        .map_err(|e| ServiceError::Internal(e.to_string()))?
+        .ok_or_else(|| ServiceError::NotFound(format!("quarantine entry `{id}` not found")))?;
+
+    // Add SHA-256 allowlist rule BEFORE restoring so the download watcher won't re-quarantine it.
+    if payload.allowlist_hash {
+        let allow_rule = PolicyRule {
+            id: Uuid::new_v4(),
+            kind: RuleKind::Sha256,
+            value: existing.sha256.clone(),
+            action: RuleAction::Allow,
+            reason: Some(format!("Restored from quarantine ({id})")),
+            created_at: Utc::now(),
+        };
+        state
+            .store
+            .insert_rule(&allow_rule)
+            .map_err(|e| ServiceError::Internal(e.to_string()))?;
+        state.reload_rules().await?;
+    }
+
+    let store = state.store.clone();
+    let restored = tokio::task::spawn_blocking(move || restore_entry(id, &store))
+        .await
+        .map_err(|e| ServiceError::Internal(e.to_string()))?
+        .map_err(|err| match err {
+            QuarantineError::NotFound(missing) => {
+                ServiceError::NotFound(format!("quarantine entry `{missing}` not found"))
+            }
+            other => ServiceError::Internal(other.to_string()),
+        })?;
+
+    Ok(Json(restored))
+}
+
+async fn delete_quarantine(
+    State(state): State<ServiceState>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<StatusCode, ServiceError> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || delete_entry(id, &store))
+        .await
+        .map_err(|e| ServiceError::Internal(e.to_string()))?
+        .map_err(|err| match err {
+            QuarantineError::NotFound(missing) => {
+                ServiceError::NotFound(format!("quarantine entry `{missing}` not found"))
+            }
+            other => ServiceError::Internal(other.to_string()),
+        })?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn post_scan(
+    State(state): State<ServiceState>,
+    Json(req): Json<ScanRequest>,
+) -> Result<Json<ScanReport>, ServiceError> {
+    let path = PathBuf::from(&req.path);
+    if !path.is_file() {
+        return Err(ServiceError::BadRequest(format!(
+            "path `{}` is not a readable regular file",
+            req.path
+        )));
+    }
+
+    let snapshot = state.threats.read().await.clone();
+    let mut report = tokio::task::spawn_blocking(move || scan_file(&path, &snapshot))
+        .await
+        .map_err(|e| ServiceError::Internal(e.to_string()))?
+        .map_err(|e| ServiceError::Internal(format!("scan failed: {e}")))?;
+
+    if report.verdict == ScanVerdict::Malicious && req.quarantine_if_malicious {
+        let q_dir = state.quarantine_dir.clone();
+        let store = state.store.clone();
+        let report_clone = report.clone();
+        let entry =
+            tokio::task::spawn_blocking(move || quarantine_file(&q_dir, &report_clone, &store))
+                .await
+                .map_err(|e| ServiceError::Internal(e.to_string()))?
+                .map_err(|e| ServiceError::Internal(e.to_string()))?;
+        report.quarantined_id = Some(entry.id);
+    }
+
+    Ok(Json(report))
+}
+
+async fn get_rules(
+    State(state): State<ServiceState>,
+) -> Result<Json<Vec<PolicyRule>>, ServiceError> {
+    let rules = state
+        .store
+        .list_rules()
+        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+    Ok(Json(rules))
+}
+
+async fn post_rule(
+    State(state): State<ServiceState>,
+    Json(req): Json<CreateRuleRequest>,
+) -> Result<(StatusCode, Json<PolicyRule>), ServiceError> {
+    let normalized = validate_rule_value(req.kind, &req.value)?;
+    let rule = PolicyRule {
+        id: Uuid::new_v4(),
+        kind: req.kind,
+        value: normalized,
+        action: req.action,
+        reason: req.reason,
+        created_at: Utc::now(),
+    };
+    state
+        .store
+        .insert_rule(&rule)
+        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+    state.reload_rules().await?;
+    Ok((StatusCode::CREATED, Json(rule)))
+}
+
+async fn delete_rule(
+    State(state): State<ServiceState>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<StatusCode, ServiceError> {
+    let removed = state
+        .store
+        .delete_rule(id)
+        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+    if !removed {
+        return Err(ServiceError::NotFound(format!("rule `{id}` not found")));
+    }
+    state.reload_rules().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn post_feeds_update(
+    State(state): State<ServiceState>,
+) -> Result<Json<FeedStats>, ServiceError> {
+    let feed_stats = {
+        let mut guard = state.threats.write().await;
+        guard.load_baseline();
+        if state.online_feeds_enabled {
+            guard.refresh_online_feeds().await
+        } else {
+            guard.stats()
+        }
+    };
+    state.sync_nftables().await;
+
+    let event = SecurityEvent {
+        id: Uuid::new_v4(),
+        kind: EventKind::FeedUpdated,
+        severity: AlertSeverity::Low,
+        summary: format!(
+            "Threat feeds updated ({} IPs, {} FQDNs, {} hashes)",
+            feed_stats.blocked_ips, feed_stats.blocked_fqdns, feed_stats.blocked_hashes
+        ),
+        target: "threat_feeds".to_owned(),
+        rule_name: None,
+        occurred_at: Utc::now(),
+    };
+    let _ = state.store.insert_event(&event);
+    Ok(Json(feed_stats))
+}
+
+fn validate_rule_value(kind: RuleKind, raw: &str) -> Result<String, ServiceError> {
+    match kind {
+        RuleKind::Ip => parse_ip_or_cidr(raw)
+            .map(|net| net.to_string())
+            .ok_or_else(|| ServiceError::BadRequest(format!("invalid IP or CIDR: `{raw}`"))),
+        RuleKind::Fqdn => {
+            let domain = normalize_fqdn(raw);
+            if domain.is_empty() || domain.contains('/') || domain.contains(' ') {
+                return Err(ServiceError::BadRequest(format!("invalid FQDN: `{raw}`")));
+            }
+            Ok(domain)
+        }
+        RuleKind::Url => {
+            if extract_url_host(raw).is_none() {
+                return Err(ServiceError::BadRequest(format!("invalid URL: `{raw}`")));
+            }
+            Ok(raw.trim().to_owned())
+        }
+        RuleKind::Sha256 => {
+            let digest = raw.trim().to_ascii_lowercase();
+            if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(ServiceError::BadRequest(format!(
+                    "invalid SHA-256 digest: `{raw}`"
+                )));
+            }
+            Ok(digest)
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -225,99 +651,252 @@ async fn shutdown_signal() {
     }
 }
 
-/// Starts the local endpoint service HTTP server and optional background API sync loop.
+/// Starts `eep-service` with all configured local protection engines and IPC listener.
 ///
 /// # Errors
 ///
-/// Returns an I/O or client configuration error if startup fails.
+/// Returns an error if initialization or binding the control socket fails.
 pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>> {
     let state = ServiceState::from_config(&config)?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    // 1. Optional online feed refresh on startup.
+    if config.enable_online_feeds {
+        let _ = state.threats.write().await.refresh_online_feeds().await;
+    }
+
+    // 2. Apply nftables IP/CIDR ruleset if enabled.
+    if config.enable_nftables {
+        state.sync_nftables().await;
+    }
+
+    // 3. Start local DNS FQDN filter if enabled.
+    let mut bg_tasks = Vec::new();
+    if config.enable_dns_filter {
+        let dns_state = state.clone();
+        let listen = config.dns_listen;
+        let upstream = config.upstream_dns;
+        let rx = shutdown_rx.clone();
+        if config.manage_resolved
+            && let Err(err) = dns::configure_systemd_resolved(listen).await
+        {
+            warn!(error = %err, "failed to configure systemd-resolved drop-in");
+        }
+        state.inner.write().await.engine_health.dns_filter_active = true;
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(err) =
+                dns::run_dns_filter(listen, upstream, dns_state.threats, dns_state.store, rx).await
+            {
+                warn!(error = %err, "DNS filter stopped with error");
+            }
+        }));
+    }
+
+    // 4. Start on-download file watcher if enabled.
+    if config.enable_watcher {
+        let dirs = if config.watch_dirs.is_empty() {
+            discover_download_dirs()
+        } else {
+            config.watch_dirs.clone()
+        };
+        let watched_labels: Vec<String> = dirs.iter().map(|p| p.display().to_string()).collect();
+        {
+            let mut guard = state.inner.write().await;
+            guard.engine_health.download_watcher_active = !dirs.is_empty();
+            guard.engine_health.watched_dirs = watched_labels;
+        }
+        if !dirs.is_empty() {
+            let q_dir = state.quarantine_dir.clone();
+            let threats = Arc::clone(&state.threats);
+            let store = state.store.clone();
+            let rx = shutdown_rx.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                if let Err(err) = run_download_watcher(dirs, q_dir, threats, store, rx).await {
+                    warn!(error = %err, "download watcher stopped with error");
+                }
+            }));
+        }
+    }
+
+    // 5. Optional upstream API heartbeat loop (omitted in local-only mode).
     if state.api_client.is_some() {
         let sync_state = state.clone();
         let interval = Duration::from_secs(config.sync_interval_secs.max(5));
-        tokio::spawn(async move {
+        bg_tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
                 let _ = sync_state.sync_once().await;
             }
-        });
+        }));
     } else {
-        info!("no upstream EEP_API_URL configured; running in standalone local mode");
+        info!("running in local-only mode (no upstream API configured)");
     }
 
-    let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    info!(listen = %config.listen, "eep-service listening");
+    // 6. Serve control API over Unix domain socket (default) or optional TCP loopback.
+    let app = build_router(state.clone());
+    if let Some(listen_addr) = config.listen {
+        let listener = tokio::net::TcpListener::bind(listen_addr).await?;
+        info!(listen = %listen_addr, "eep-service listening on TCP");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    } else {
+        serve_unix_socket(&config.socket, app).await?;
+    }
+
+    // 7. Graceful teardown of background engines and OS hooks.
+    let _ = shutdown_tx.send(true);
+    for handle in bg_tasks {
+        let _ = handle.await;
+    }
+    if config.enable_nftables
+        && let Err(err) = nftables::teardown().await
+    {
+        warn!(error = %err, "failed to tear down nftables table inet eep");
+    }
+    if config.enable_dns_filter && config.manage_resolved {
+        dns::teardown_systemd_resolved().await;
+    }
+    if config.listen.is_none() && config.socket.exists() {
+        let _ = std::fs::remove_file(&config.socket);
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn serve_unix_socket(socket_path: &Path, app: Router) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = socket_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if socket_path.exists() {
+        let _ = tokio::fs::remove_file(socket_path).await;
+    }
+
+    let listener = tokio::net::UnixListener::bind(socket_path)?;
+    // Allow local users in the service group (or workstation user) to connect.
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666))?;
+    info!(socket = %socket_path.display(), "eep-service listening on Unix socket");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    Ok(())
+        .await
+}
+
+#[cfg(not(unix))]
+async fn serve_unix_socket(_socket_path: &Path, _app: Router) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Unix domain sockets are only supported on Unix platforms; pass --listen",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
     use axum::http::Request;
+    use tempfile::tempdir;
     use tower::ServiceExt;
 
     use super::*;
+    use crate::scanner::engine::EICAR_SIGNATURE;
 
-    fn test_state() -> ServiceState {
-        let config = ServiceConfig {
-            listen: DEFAULT_LOCAL_SERVICE_ADDR
-                .parse()
-                .expect("valid default addr"),
+    fn test_config(data_dir: PathBuf) -> ServiceConfig {
+        ServiceConfig {
+            socket: data_dir.join("eep.sock"),
+            listen: None,
+            data_dir,
+            watch_dirs: Vec::new(),
+            enable_nftables: false,
+            enable_dns_filter: false,
+            manage_resolved: false,
+            dns_listen: DEFAULT_DNS_LISTEN_ADDR.parse().expect("valid dns addr"),
+            upstream_dns: "1.1.1.1:53".parse().expect("valid upstream"),
+            enable_watcher: false,
+            enable_online_feeds: false,
             api_url: None,
             sync_interval_secs: 30,
-            hostname: Some("test-host".to_owned()),
-        };
-        ServiceState::from_config(&config).expect("valid config")
+            hostname: Some("fedora-test".to_owned()),
+        }
     }
 
     #[tokio::test]
-    async fn status_and_isolation_endpoints_work_in_memory() {
-        let app = build_router(test_state());
+    async fn local_rules_scan_and_quarantine_endpoints_work_end_to_end() {
+        let dir = tempdir().expect("tempdir");
+        let config = test_config(dir.path().to_path_buf());
+        let state = ServiceState::in_memory(&config, dir.path().join("quarantine"))
+            .expect("in-memory state");
+        let app = build_router(state);
 
-        let response = app
+        // 1. Add a custom blocked FQDN rule.
+        let create_rule = CreateRuleRequest {
+            kind: RuleKind::Fqdn,
+            value: "evil.example.invalid".to_owned(),
+            action: RuleAction::Block,
+            reason: Some("unit test".to_owned()),
+        };
+        let rule_res = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/status")
-                    .body(Body::empty())
-                    .expect("build request"),
+                    .method("POST")
+                    .uri("/api/v1/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&create_rule).expect("json"),
+                    ))
+                    .expect("req"),
             )
             .await
-            .expect("call router");
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect("router");
+        assert_eq!(rule_res.status(), StatusCode::CREATED);
 
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 64)
-            .await
-            .expect("read body");
-        let status: ServiceStatus = serde_json::from_slice(&body).expect("parse status");
-        assert_eq!(status.hostname, "test-host");
-        assert_eq!(status.protection_status, ProtectionStatus::Protected);
-        assert!(!status.api_connected);
+        // 2. Scan and quarantine an EICAR file.
+        let sample = dir.path().join("eicar.com");
+        std::fs::write(&sample, EICAR_SIGNATURE).expect("write eicar");
 
-        let iso_response = app
+        let scan_req = ScanRequest {
+            path: sample.display().to_string(),
+            quarantine_if_malicious: true,
+        };
+        let scan_response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/isolation")
+                    .uri("/api/v1/scan")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"isolated":true}"#))
-                    .expect("build request"),
+                    .body(Body::from(serde_json::to_string(&scan_req).expect("json")))
+                    .expect("req"),
             )
             .await
-            .expect("call router");
-        assert_eq!(iso_response.status(), StatusCode::OK);
+            .expect("router");
+        assert_eq!(scan_response.status(), StatusCode::OK);
 
-        let iso_body = axum::body::to_bytes(iso_response.into_body(), 1024 * 64)
+        let body = axum::body::to_bytes(scan_response.into_body(), 64 * 1024)
             .await
-            .expect("read body");
-        let updated: ServiceStatus = serde_json::from_slice(&iso_body).expect("parse status");
-        assert_eq!(updated.protection_status, ProtectionStatus::Isolated);
+            .expect("bytes");
+        let report: ScanReport = serde_json::from_slice(&body).expect("report");
+        assert_eq!(report.verdict, ScanVerdict::Malicious);
+        let q_id = report.quarantined_id.expect("quarantined");
+        assert!(!sample.exists());
+
+        // 3. Restore from quarantine with hash allowlisting.
+        let restore_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/quarantine/{q_id}/restore"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"allowlist_hash":true}"#))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(restore_res.status(), StatusCode::OK);
+        assert!(sample.exists());
     }
 }

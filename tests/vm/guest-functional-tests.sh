@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Guest-side end-to-end functional test suite for OpenHATOS EEP on Fedora Workstation 45.
+# Executed strictly inside the ephemeral QEMU/KVM VM.
+
+echo "=== [1/7] Verify eep-service socket & status ==="
+for _ in $(seq 1 20); do
+    if [[ -S /run/eep/eep.sock ]]; then
+        break
+    fi
+    sleep 0.5
+done
+
+if ! STATUS_JSON="$(eep-cli status --json)"; then
+    echo "eep-cli status failed; dumping systemd status and journal:" >&2
+    sudo systemctl status eep-service.service --no-pager || true
+    sudo journalctl -u eep-service.service --no-pager -n 40 || true
+    exit 1
+fi
+echo "${STATUS_JSON}" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["protection_status"] == "protected", s
+assert s["engine_health"]["nftables_active"] is True, s
+assert s["engine_health"]["dns_filter_active"] is True, s
+assert s["engine_health"]["download_watcher_active"] is True, s
+print("Status OK:", s["hostname"], s["feed_stats"])
+'
+
+echo "=== [2/7] Verify malicious IP blocking via nftables ==="
+sudo nft list set inet eep blocked_ipv4 | grep -q "203.0.113.10"
+if curl -sS --connect-timeout 2 http://203.0.113.10/ >/dev/null 2>&1; then
+    echo "FAIL: connection to blocked IP 203.0.113.10 succeeded unexpectedly" >&2
+    exit 1
+fi
+echo "Blocked IP 203.0.113.10 rejected as expected."
+
+echo "=== [3/7] Verify malicious FQDN blocking via local DNS filter ==="
+if resolvectl query malware.eep.example >/dev/null 2>&1; then
+    echo "FAIL: malware.eep.example resolved unexpectedly" >&2
+    exit 1
+fi
+if ! eep-cli events --json | python3 -c '
+import json, sys
+events = json.load(sys.stdin)
+assert any(e["kind"] == "network_fqdn_blocked" and e["target"] == "malware.eep.example" for e in events), events
+print("FQDN block event recorded.")
+'; then
+    sudo resolvectl status --no-pager || true
+    sudo journalctl -u eep-service.service --no-pager -n 30 || true
+    exit 1
+fi
+
+echo "=== [4/7] Verify custom URL rule blocking ==="
+eep-cli rules block url "http://dropper.eep.example/stage1.bin" --reason "vm-test"
+if resolvectl query dropper.eep.example >/dev/null 2>&1; then
+    echo "FAIL: dropper.eep.example resolved unexpectedly" >&2
+    exit 1
+fi
+echo "Custom URL host dropper.eep.example blocked."
+
+echo "=== [5/7] Verify on-download file scanning & quarantine ==="
+mkdir -p "${HOME}/Downloads"
+SERVE_DIR="$(mktemp -d)"
+printf 'Benign Fedora Workstation document\n' > "${SERVE_DIR}/benign.txt"
+printf 'X5O!P%%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "${SERVE_DIR}/eicar.com"
+
+python3 -m http.server 18080 --bind 127.0.0.1 --directory "${SERVE_DIR}" >/dev/null 2>&1 &
+HTTP_PID=$!
+trap 'kill "${HTTP_PID}" 2>/dev/null || true; rm -rf "${SERVE_DIR}"' EXIT
+sleep 0.5
+
+curl -fsSL http://127.0.0.1:18080/benign.txt -o "${HOME}/Downloads/benign.txt"
+curl -fsSL http://127.0.0.1:18080/eicar.com -o "${HOME}/Downloads/eicar.com"
+sleep 1.5
+
+test -f "${HOME}/Downloads/benign.txt"
+if [[ -e "${HOME}/Downloads/eicar.com" ]]; then
+    echo "FAIL: EICAR file was not quarantined from ~/Downloads" >&2
+    sudo journalctl -u eep-service.service --no-pager -n 30 || true
+    exit 1
+fi
+
+QUAR_ID="$(eep-cli quarantine list --json | python3 -c '
+import json, sys
+entries = json.load(sys.stdin)
+assert len(entries) >= 1, entries
+print(entries[0]["id"])
+')"
+echo "EICAR automatically quarantined with ID ${QUAR_ID}."
+
+echo "=== [6/7] Verify quarantine restore with SHA-256 allowlist ==="
+eep-cli quarantine restore "${QUAR_ID}"
+sleep 1
+test -f "${HOME}/Downloads/eicar.com"
+rm -f "${HOME}/Downloads/eicar.com" "${HOME}/Downloads/benign.txt"
+echo "Quarantine restore verified."
+
+echo "=== [7/7] Verify clean service teardown (nftables + systemd-resolved) ==="
+sudo systemctl stop eep-service.service
+sleep 0.5
+if sudo nft list table inet eep >/dev/null 2>&1; then
+    echo "FAIL: nftables table inet eep still present after service stop" >&2
+    exit 1
+fi
+if [[ -f /etc/systemd/resolved.conf.d/99-eep.conf ]]; then
+    echo "FAIL: systemd-resolved drop-in still present after service stop" >&2
+    exit 1
+fi
+echo "ALL FEDORA 45 VM FUNCTIONAL TESTS PASSED!"

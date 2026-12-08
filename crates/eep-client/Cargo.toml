@@ -1,6 +1,6 @@
 [package]
 name = "eep-client"
-description = "Shared HTTP client library for communicating with eep-service and eep-api"
+description = "Shared HTTP and Unix domain socket client library for eep-service and eep-api"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,3 +15,4 @@ eep-core.workspace = true
 reqwest.workspace = true
 thiserror.workspace = true
 url.workspace = true
+uuid.workspace = true

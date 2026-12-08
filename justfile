@@ -56,3 +56,7 @@ web-dev:
 helm-check:
     helm lint deploy/helm/eep-api
     helm template eep-api deploy/helm/eep-api > /dev/null
+
+# Run isolated Fedora 45 QEMU/KVM functional tests (never touches dev workstation)
+vm-test:
+    bash tests/vm/run-fedora-vm-tests.sh

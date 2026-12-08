@@ -1,17 +1,24 @@
-//! Shared HTTP client library for `OpenHATOS` EEP.
+//! Shared HTTP and Unix Domain Socket client library for `OpenHATOS` EEP.
 //!
-//! - [`LocalServiceClient`] is used by `eep-cli` and `eep-gui` to communicate with `eep-service`.
-//! - [`ApiClient`] is used by `eep-service` to synchronize heartbeats and telemetry with `eep-api`.
+//! - [`LocalServiceClient`] is used by `eep-cli` and `eep-gui` to communicate with `eep-service`
+//!   over a Unix domain socket (`/run/eep/eep.sock`) or loopback HTTP.
+//! - [`ApiClient`] is used by `eep-service` when optional upstream `eep-api` sync is enabled.
 
+use std::path::Path;
 use std::time::Duration;
 
-use eep_core::{EndpointHeartbeat, EndpointRecord, FleetStatus, IsolationRequest, ServiceStatus};
+use eep_core::{
+    CreateRuleRequest, EndpointHeartbeat, EndpointRecord, FeedStats, FleetStatus, IsolationRequest,
+    PolicyRule, QuarantineEntry, RestoreRequest, ScanReport, ScanRequest, SecurityEvent,
+    ServiceStatus,
+};
 use thiserror::Error;
 use url::Url;
+use uuid::Uuid;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Errors returned by EEP HTTP clients.
+/// Errors returned by EEP clients.
 #[derive(Debug, Error)]
 pub enum ClientError {
     /// Base URL could not be parsed.
@@ -24,16 +31,19 @@ pub enum ClientError {
         source: url::ParseError,
     },
     /// Underlying HTTP transport or serialization error.
-    #[error("HTTP request failed: {0}")]
+    #[error("request failed: {0}")]
     Http(#[from] reqwest::Error),
-    /// Remote server returned a non-success HTTP status code.
-    #[error("remote service returned HTTP {status}: {body}")]
+    /// Remote service returned a non-success HTTP status code.
+    #[error("service returned HTTP {status}: {body}")]
     UnexpectedStatus {
         /// HTTP status code.
         status: u16,
-        /// Truncated response body for diagnostics.
+        /// Response body for diagnostics.
         body: String,
     },
+    /// Unix sockets are not supported on this platform.
+    #[error("unix domain sockets are only supported on Unix platforms")]
+    UnsupportedPlatform,
 }
 
 fn build_http_client() -> Result<reqwest::Client, ClientError> {
@@ -42,6 +52,20 @@ fn build_http_client() -> Result<reqwest::Client, ClientError> {
         .timeout(DEFAULT_TIMEOUT)
         .build()?;
     Ok(client)
+}
+
+#[cfg(unix)]
+fn build_unix_client(socket_path: &Path) -> Result<reqwest::Client, ClientError> {
+    let client = reqwest::Client::builder()
+        .unix_socket(socket_path)
+        .timeout(DEFAULT_TIMEOUT)
+        .build()?;
+    Ok(client)
+}
+
+#[cfg(not(unix))]
+fn build_unix_client(_socket_path: &Path) -> Result<reqwest::Client, ClientError> {
+    Err(ClientError::UnsupportedPlatform)
 }
 
 fn parse_base_url(raw: &str) -> Result<Url, ClientError> {
@@ -68,27 +92,64 @@ async fn check_status(response: reqwest::Response) -> Result<reqwest::Response, 
 #[derive(Debug, Clone)]
 pub struct LocalServiceClient {
     base_url: Url,
+    endpoint_label: String,
     http: reqwest::Client,
 }
 
 impl LocalServiceClient {
-    /// Creates a new client targeting the given local service URL.
+    /// Creates a new client targeting either a Unix domain socket path (e.g., `/run/eep/eep.sock`)
+    /// or an HTTP(S) base URL (e.g., `http://127.0.0.1:9443`).
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::InvalidUrl`] if `base_url` is not a valid URL, or
-    /// [`ClientError::Http`] if the TLS/HTTP client cannot be initialized.
-    pub fn new(base_url: &str) -> Result<Self, ClientError> {
+    /// Returns [`ClientError`] if the URL is invalid or the underlying HTTP client fails to build.
+    pub fn new(target: &str) -> Result<Self, ClientError> {
+        let trimmed = target.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let base_url = parse_base_url(trimmed)?;
+            Ok(Self {
+                endpoint_label: base_url.to_string(),
+                base_url,
+                http: build_http_client()?,
+            })
+        } else {
+            Self::connect_socket(Path::new(trimmed))
+        }
+    }
+
+    /// Creates a new client communicating over the given Unix domain socket path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the socket client cannot be initialized or on non-Unix platforms.
+    pub fn connect_socket(socket_path: &Path) -> Result<Self, ClientError> {
+        let base_url = parse_base_url("http://localhost")?;
         Ok(Self {
-            base_url: parse_base_url(base_url)?,
-            http: build_http_client()?,
+            base_url,
+            endpoint_label: socket_path.display().to_string(),
+            http: build_unix_client(socket_path)?,
         })
     }
 
-    /// Returns the normalized base URL configured for this client.
+    /// Returns the human-readable target label (socket path or URL).
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.endpoint_label
+    }
+
+    /// Returns the normalized HTTP base URL used internally.
     #[must_use]
     pub fn base_url(&self) -> &Url {
         &self.base_url
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Url, ClientError> {
+        self.base_url
+            .join(path)
+            .map_err(|source| ClientError::InvalidUrl {
+                url: path.to_owned(),
+                source,
+            })
     }
 
     /// Checks whether the local service responds cleanly to `/healthz`.
@@ -97,14 +158,7 @@ impl LocalServiceClient {
     ///
     /// Returns an error if the request fails or returns a non-2xx status.
     pub async fn health(&self) -> Result<(), ClientError> {
-        let url = self
-            .base_url
-            .join("healthz")
-            .map_err(|source| ClientError::InvalidUrl {
-                url: "healthz".to_owned(),
-                source,
-            })?;
-        let response = self.http.get(url).send().await?;
+        let response = self.http.get(self.endpoint("healthz")?).send().await?;
         let _ = check_status(response).await?;
         Ok(())
     }
@@ -115,14 +169,11 @@ impl LocalServiceClient {
     ///
     /// Returns an error if the service is unreachable or returns an invalid payload.
     pub async fn status(&self) -> Result<ServiceStatus, ClientError> {
-        let url =
-            self.base_url
-                .join("api/v1/status")
-                .map_err(|source| ClientError::InvalidUrl {
-                    url: "api/v1/status".to_owned(),
-                    source,
-                })?;
-        let response = self.http.get(url).send().await?;
+        let response = self
+            .http
+            .get(self.endpoint("api/v1/status")?)
+            .send()
+            .await?;
         let response = check_status(response).await?;
         Ok(response.json().await?)
     }
@@ -133,14 +184,7 @@ impl LocalServiceClient {
     ///
     /// Returns an error if the service is unreachable or returns a non-2xx status.
     pub async fn trigger_sync(&self) -> Result<ServiceStatus, ClientError> {
-        let url = self
-            .base_url
-            .join("api/v1/sync")
-            .map_err(|source| ClientError::InvalidUrl {
-                url: "api/v1/sync".to_owned(),
-                source,
-            })?;
-        let response = self.http.post(url).send().await?;
+        let response = self.http.post(self.endpoint("api/v1/sync")?).send().await?;
         let response = check_status(response).await?;
         Ok(response.json().await?)
     }
@@ -151,17 +195,149 @@ impl LocalServiceClient {
     ///
     /// Returns an error if the service is unreachable or rejects the request.
     pub async fn set_isolation(&self, isolated: bool) -> Result<ServiceStatus, ClientError> {
-        let url =
-            self.base_url
-                .join("api/v1/isolation")
-                .map_err(|source| ClientError::InvalidUrl {
-                    url: "api/v1/isolation".to_owned(),
-                    source,
-                })?;
         let response = self
             .http
-            .post(url)
+            .post(self.endpoint("api/v1/isolation")?)
             .json(&IsolationRequest { isolated })
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Lists recent security events recorded by `eep-service`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or returns a non-2xx status.
+    pub async fn list_events(&self, limit: usize) -> Result<Vec<SecurityEvent>, ClientError> {
+        let mut url = self.endpoint("api/v1/events")?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+        let response = self.http.get(url).send().await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Lists all files currently held in the quarantine vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or returns a non-2xx status.
+    pub async fn list_quarantine(&self) -> Result<Vec<QuarantineEntry>, ClientError> {
+        let response = self
+            .http
+            .get(self.endpoint("api/v1/quarantine")?)
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Restores a quarantined file to its original path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry does not exist or restore fails.
+    pub async fn restore_quarantine(
+        &self,
+        id: Uuid,
+        allowlist_hash: bool,
+    ) -> Result<QuarantineEntry, ClientError> {
+        let path = format!("api/v1/quarantine/{id}/restore");
+        let response = self
+            .http
+            .post(self.endpoint(&path)?)
+            .json(&RestoreRequest { allowlist_hash })
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Permanently deletes a file from the quarantine vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry does not exist or deletion fails.
+    pub async fn delete_quarantine(&self, id: Uuid) -> Result<(), ClientError> {
+        let path = format!("api/v1/quarantine/{id}");
+        let response = self.http.delete(self.endpoint(&path)?).send().await?;
+        let _ = check_status(response).await?;
+        Ok(())
+    }
+
+    /// Requests an on-demand scan of a local file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be scanned or the service is unreachable.
+    pub async fn scan_path(
+        &self,
+        path: &str,
+        quarantine_if_malicious: bool,
+    ) -> Result<ScanReport, ClientError> {
+        let response = self
+            .http
+            .post(self.endpoint("api/v1/scan")?)
+            .json(&ScanRequest {
+                path: path.to_owned(),
+                quarantine_if_malicious,
+            })
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Lists custom local allow/block policy rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or returns a non-2xx status.
+    pub async fn list_rules(&self) -> Result<Vec<PolicyRule>, ClientError> {
+        let response = self.http.get(self.endpoint("api/v1/rules")?).send().await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Adds a custom allow/block policy rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the indicator is invalid or the service rejects the rule.
+    pub async fn add_rule(&self, req: &CreateRuleRequest) -> Result<PolicyRule, ClientError> {
+        let response = self
+            .http
+            .post(self.endpoint("api/v1/rules")?)
+            .json(req)
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Deletes a custom policy rule by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the rule does not exist or deletion fails.
+    pub async fn delete_rule(&self, id: Uuid) -> Result<(), ClientError> {
+        let path = format!("api/v1/rules/{id}");
+        let response = self.http.delete(self.endpoint(&path)?).send().await?;
+        let _ = check_status(response).await?;
+        Ok(())
+    }
+
+    /// Triggers a refresh of threat intelligence feeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or feed refresh fails.
+    pub async fn update_feeds(&self) -> Result<FeedStats, ClientError> {
+        let response = self
+            .http
+            .post(self.endpoint("api/v1/feeds/update")?)
             .send()
             .await?;
         let response = check_status(response).await?;
@@ -259,13 +435,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_trailing_slash_in_base_url() {
+    fn normalizes_trailing_slash_in_http_base_url() {
         let client = LocalServiceClient::new("http://127.0.0.1:9443").expect("valid URL");
         assert_eq!(client.base_url().as_str(), "http://127.0.0.1:9443/");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn rejects_invalid_url_without_panicking() {
+    fn accepts_unix_socket_path_in_new() {
+        let client = LocalServiceClient::new("/run/eep/eep.sock").expect("valid socket path");
+        assert_eq!(client.target(), "/run/eep/eep.sock");
+    }
+
+    #[test]
+    fn rejects_invalid_api_url_without_panicking() {
         let result = ApiClient::new("not a url");
         assert!(matches!(result, Err(ClientError::InvalidUrl { .. })));
     }
