@@ -460,11 +460,15 @@ async fn fetch_snapshot(target: String) -> Result<DashboardSnapshot, String> {
 ///
 /// Returns an error if the local service client cannot be constructed.
 pub async fn run_notifier(socket_path: String) -> Result<(), String> {
+    const EVENT_PAGE_SIZE: usize = 100;
+    const MAX_PAGES_PER_TICK: usize = 50;
+
     let client = LocalServiceClient::new(&socket_path).map_err(|e| e.to_string())?;
     let posture = Arc::new(RwLock::new(TrayPosture::Offline));
+    let mut last_posture = TrayPosture::Offline;
 
     #[cfg(target_os = "linux")]
-    let _tray_conn = match crate::tray::register_tray_indicator(Arc::clone(&posture)).await {
+    let tray_conn = match crate::tray::register_tray_indicator(Arc::clone(&posture)).await {
         Ok(conn) => {
             info!("registered StatusNotifierItem tray indicator");
             Some(conn)
@@ -477,9 +481,17 @@ pub async fn run_notifier(socket_path: String) -> Result<(), String> {
 
     let mut tracker = EventTracker::default();
     let mut limiter = NotificationRateLimiter::default();
-    if let Ok(initial_events) = client.list_events(50).await {
-        tracker.seed(&initial_events);
-    }
+    let mut event_cursor = match client.list_events(50).await {
+        Ok(initial_events) => {
+            let cursor = initial_events.first().map_or_else(
+                || jiff::Timestamp::now().to_string(),
+                |e| e.occurred_at.to_string(),
+            );
+            tracker.seed(&initial_events);
+            cursor
+        }
+        Err(_) => jiff::Timestamp::now().to_string(),
+    };
 
     let mut ticker = tokio::time::interval(Duration::from_secs(3));
     loop {
@@ -489,16 +501,49 @@ pub async fn run_notifier(socket_path: String) -> Result<(), String> {
             Ok(status) => TrayPosture::from_status(Some(&status)),
             Err(_) => TrayPosture::Offline,
         };
-        *posture.write().await = next_posture;
+        if next_posture != last_posture {
+            *posture.write().await = next_posture;
+            last_posture = next_posture;
+            #[cfg(target_os = "linux")]
+            if let Some(ref conn) = tray_conn
+                && let Err(err) = crate::tray::notify_posture_changed(conn, next_posture).await
+            {
+                warn!(error = %err, "failed to emit tray posture change signals");
+            }
+        }
 
-        if let Ok(events) = client.list_events(25).await {
-            for ev in tracker.collect_new(&events) {
+        for _ in 0..MAX_PAGES_PER_TICK {
+            let Ok(events) = client
+                .list_events_since(&event_cursor, EVENT_PAGE_SIZE)
+                .await
+            else {
+                break;
+            };
+            let page_len = events.len();
+            let last_ts = events.last().map(|e| e.occurred_at.to_string());
+            let unseen = tracker.collect_new(&events);
+            let unseen_empty = unseen.is_empty();
+
+            for ev in unseen {
                 if limiter.should_notify(&ev, Instant::now()) {
                     let notif = map_event_to_notification(&ev);
                     if let Err(err) = send_dbus_notification(&notif).await {
                         warn!(error = %err, "failed to dispatch desktop notification");
                     }
                 }
+            }
+
+            let advanced = match last_ts {
+                Some(ts) => {
+                    let changed = ts != event_cursor;
+                    event_cursor = ts;
+                    changed
+                }
+                None => false,
+            };
+
+            if page_len < EVENT_PAGE_SIZE || (unseen_empty && !advanced) {
+                break;
             }
         }
     }

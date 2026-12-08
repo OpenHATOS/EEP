@@ -141,21 +141,14 @@ impl Store {
         Ok(())
     }
 
-    /// Returns the most recent security events up to `limit`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError`] if querying or decoding fails.
-    pub fn list_events(&self, limit: usize) -> Result<Vec<SecurityEvent>, StoreError> {
+    fn query_events<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> Result<Vec<SecurityEvent>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, severity, summary, target, rule_name, occurred_at
-             FROM events
-             ORDER BY occurred_at DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit_i64], |row| {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |row| {
             let id_str: String = row.get(0)?;
             let kind_str: String = row.get(1)?;
             let sev_str: String = row.get(2)?;
@@ -191,6 +184,43 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Returns the most recent security events up to `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding fails.
+    pub fn list_events(&self, limit: usize) -> Result<Vec<SecurityEvent>, StoreError> {
+        let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
+        self.query_events(
+            "SELECT id, kind, severity, summary, target, rule_name, occurred_at
+             FROM events
+             ORDER BY occurred_at DESC
+             LIMIT ?1",
+            params![limit_i64],
+        )
+    }
+
+    /// Returns security events at or after `since`, ordered oldest first up to `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding fails.
+    pub fn list_events_since(
+        &self,
+        since: &str,
+        limit: usize,
+    ) -> Result<Vec<SecurityEvent>, StoreError> {
+        let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
+        self.query_events(
+            "SELECT id, kind, severity, summary, target, rule_name, occurred_at
+             FROM events
+             WHERE occurred_at >= ?1
+             ORDER BY occurred_at ASC, id ASC
+             LIMIT ?2",
+            params![since, limit_i64],
+        )
     }
 
     /// Persists a [`QuarantineEntry`].
@@ -412,5 +442,38 @@ mod tests {
         assert_eq!(store.list_rules().expect("list rules").len(), 1);
         assert!(store.delete_rule(rule.id).expect("delete rule"));
         assert_eq!(store.list_rules().expect("list rules").len(), 0);
+    }
+
+    #[test]
+    fn list_events_since_drains_chronologically() {
+        let store = Store::open_in_memory().expect("in-memory sqlite");
+        let base: Timestamp = "2026-12-08T12:00:00Z".parse().expect("timestamp");
+        for offset in 0_i64..4 {
+            let event = SecurityEvent {
+                id: Uuid::new_v4(),
+                kind: EventKind::NetworkFqdnBlocked,
+                severity: AlertSeverity::High,
+                summary: format!("event {offset}"),
+                target: format!("host-{offset}.invalid"),
+                rule_name: None,
+                occurred_at: base
+                    .checked_add(jiff::Span::new().seconds(offset))
+                    .expect("add seconds"),
+            };
+            store.insert_event(&event).expect("insert event");
+        }
+
+        let page1 = store
+            .list_events_since("2026-12-08T12:00:01Z", 2)
+            .expect("page 1");
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].summary, "event 1");
+        assert_eq!(page1[1].summary, "event 2");
+
+        let cursor = page1[1].occurred_at.to_string();
+        let page2 = store.list_events_since(&cursor, 2).expect("page 2");
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].summary, "event 2");
+        assert_eq!(page2[1].summary, "event 3");
     }
 }

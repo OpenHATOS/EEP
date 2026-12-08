@@ -130,6 +130,55 @@ impl EepStatusNotifier {
             let _ = std::process::Command::new(exe).spawn();
         }
     }
+
+    #[zbus(signal)]
+    async fn new_icon(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn new_status(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        status: &str,
+    ) -> zbus::Result<()>;
+}
+
+/// Emits `PropertiesChanged` and `StatusNotifierItem` `NewIcon` / `NewStatus` signals after a
+/// tray posture transition.
+///
+/// # Errors
+///
+/// Returns an error if the exported `/StatusNotifierItem` interface cannot be resolved or D-Bus
+/// signal emission fails.
+#[cfg(target_os = "linux")]
+pub async fn notify_posture_changed(
+    conn: &zbus::Connection,
+    posture: TrayPosture,
+) -> Result<(), String> {
+    let iface = conn
+        .object_server()
+        .interface::<_, EepStatusNotifier>("/StatusNotifierItem")
+        .await
+        .map_err(|e| format!("failed to resolve StatusNotifierItem interface: {e}"))?;
+
+    let emitter = iface.signal_emitter();
+    iface
+        .get()
+        .await
+        .status_changed(emitter)
+        .await
+        .map_err(|e| format!("failed to emit Status property change: {e}"))?;
+    iface
+        .get()
+        .await
+        .icon_name_changed(emitter)
+        .await
+        .map_err(|e| format!("failed to emit IconName property change: {e}"))?;
+    EepStatusNotifier::new_icon(emitter)
+        .await
+        .map_err(|e| format!("failed to emit NewIcon signal: {e}"))?;
+    EepStatusNotifier::new_status(emitter, posture.item_status())
+        .await
+        .map_err(|e| format!("failed to emit NewStatus signal: {e}"))?;
+    Ok(())
 }
 
 /// Registers the `org.kde.StatusNotifierItem` object on the session D-Bus and notifies

@@ -486,6 +486,8 @@ impl ServiceState {
 struct EventsQuery {
     #[serde(default = "default_event_limit")]
     limit: usize,
+    #[serde(default)]
+    since: Option<String>,
 }
 
 const fn default_event_limit() -> usize {
@@ -563,10 +565,16 @@ async fn get_events(
     State(state): State<ServiceState>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Json<Vec<SecurityEvent>>, ServiceError> {
-    let events = state
-        .store
-        .list_events(query.limit)
-        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+    let events = match query
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(since) => state.store.list_events_since(since, query.limit),
+        None => state.store.list_events(query.limit),
+    }
+    .map_err(|e| ServiceError::Internal(e.to_string()))?;
     Ok(Json(events))
 }
 

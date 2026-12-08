@@ -238,6 +238,25 @@ impl LocalServiceClient {
         Ok(response.json().await?)
     }
 
+    /// Lists security events at or after `since`, ordered oldest first up to `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or returns a non-2xx status.
+    pub async fn list_events_since(
+        &self,
+        since: &str,
+        limit: usize,
+    ) -> Result<Vec<SecurityEvent>, ClientError> {
+        let mut url = self.endpoint("api/v1/events")?;
+        url.query_pairs_mut()
+            .append_pair("since", since)
+            .append_pair("limit", &limit.to_string());
+        let response = self.http.get(url).send().await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
     /// Lists all files currently held in the quarantine vault.
     ///
     /// # Errors
