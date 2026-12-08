@@ -91,8 +91,11 @@ pub enum TraceEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HashCacheKey {
     path: String,
+    dev: u64,
+    ino: u64,
     len: u64,
     mtime_secs: u64,
+    mtime_nanos: u32,
 }
 
 /// Bounded in-memory process lineage cache correlating `PID`, `PPID`, `UID`, executable path,
@@ -230,9 +233,9 @@ impl ProcessLineageCache {
             started_at: Timestamp::now(),
         };
 
-        if node.ppid == 0
-            && let Some(prev) = existing
+        if let Some(prev) = existing
             && prev.ppid != 0
+            && (node.ppid == 0 || (node.ppid == 1 && prev.ppid != 1))
         {
             node.ppid = prev.ppid;
         }
@@ -334,15 +337,25 @@ impl ProcessLineageCache {
         if !meta.is_file() || meta.len() > MAX_HASH_FILE_BYTES {
             return None;
         }
-        let mtime_secs = meta
+        let (mtime_secs, mtime_nanos) = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0_u64, 0_u64);
         let key = HashCacheKey {
             path: path.to_owned(),
+            dev,
+            ino,
             len: meta.len(),
             mtime_secs,
+            mtime_nanos,
         };
         if let Some(cached) = self.hash_cache.get(&key) {
             return Some(cached.clone());
@@ -430,7 +443,10 @@ fn read_proc_node(
         })
         .filter(|s| !s.is_empty());
 
-    let sha256 = exe.as_deref().and_then(|p| cache.hash_executable(p));
+    let proc_exe_path = format!("{proc_dir}/exe");
+    let sha256 = cache
+        .hash_executable(&proc_exe_path)
+        .or_else(|| exe.as_deref().and_then(|p| cache.hash_executable(p)));
 
     Some(ProcessNode {
         pid,
@@ -448,8 +464,17 @@ fn read_proc_node(
 #[must_use]
 pub fn parse_trace_line(line: &str) -> Option<TraceEvent> {
     if let Some((_, body)) = line.split_once("sched_process_exec:") {
-        let filename = extract_field(body, "filename=")?.to_owned();
-        let pid = extract_field(body, "pid=")?.parse::<u32>().ok()?;
+        let trimmed = body.trim();
+        let before_old = trimmed
+            .rsplit_once(" old_pid=")
+            .map_or(trimmed, |(left, _)| left);
+        let (left, pid_str) = before_old.rsplit_once(" pid=")?;
+        let pid = pid_str.split_whitespace().next()?.parse::<u32>().ok()?;
+        let filename = left
+            .trim_start()
+            .strip_prefix("filename=")?
+            .trim()
+            .to_owned();
         let comm = header_comm(line);
         return Some(TraceEvent::Exec {
             pid,
@@ -479,9 +504,12 @@ pub fn parse_trace_line(line: &str) -> Option<TraceEvent> {
 }
 
 fn header_comm(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    let dash_pos = trimmed.find('-')?;
-    let candidate = trimmed.get(..dash_pos)?.trim();
+    let prefix = line.split('[').next()?.trim();
+    let (comm_part, pid_part) = prefix.rsplit_once('-')?;
+    if !pid_part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let candidate = comm_part.trim();
     if candidate.is_empty() {
         None
     } else {
@@ -720,12 +748,13 @@ fn run_trace_loop(
     use std::io::{BufRead, BufReader};
 
     let mut reader = BufReader::new(pipe_file);
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
     while !stop_bg.load(Ordering::Relaxed) {
-        line.clear();
-        match reader.read_line(&mut line) {
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
             Ok(0) => break,
             Ok(_) => {
+                let line = String::from_utf8_lossy(&raw_line);
                 let Some(ev) = parse_trace_line(&line) else {
                     continue;
                 };
@@ -836,6 +865,16 @@ mod tests {
             Some(TraceEvent::Exit {
                 pid: 2145,
                 comm: "curl".to_owned(),
+            })
+        );
+
+        let spoofed_exec = "   sshd-session-941     [000] d..1. 1234.580000: sched_process_exec: filename=/tmp/evil pid=999 pid=2145 old_pid=2145";
+        assert_eq!(
+            parse_trace_line(spoofed_exec),
+            Some(TraceEvent::Exec {
+                pid: 2145,
+                filename: "/tmp/evil pid=999".to_owned(),
+                comm: Some("sshd-session".to_owned()),
             })
         );
     }

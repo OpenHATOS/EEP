@@ -6,7 +6,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 
-char LICENSE[] SEC("license") = "Dual MIT/Apache-2.0";
+char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 enum eep_proc_event_kind {
     EEP_PROC_EXEC = 1,

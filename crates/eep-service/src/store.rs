@@ -113,7 +113,15 @@ impl Store {
             );
             ",
         )?;
-        let _ = conn.execute("ALTER TABLE events ADD COLUMN process_json TEXT", []);
+        let mut stmt = conn.prepare("PRAGMA table_info(events)")?;
+        let has_process_json = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "process_json");
+        if !has_process_json {
+            conn.execute("ALTER TABLE events ADD COLUMN process_json TEXT", [])?;
+        }
         Ok(())
     }
 
