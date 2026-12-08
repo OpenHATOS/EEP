@@ -493,6 +493,7 @@ fn record_rollback_event(store: &Store, summary: &str, source: &str) {
         target: "threat_feeds".to_owned(),
         rule_name: Some(source.to_owned()),
         occurred_at: Timestamp::now(),
+        process: None,
     };
     let _ = store.insert_event(&event);
 }

@@ -277,6 +277,7 @@ async fn handle_dns_packet(
                 target: parsed.qname,
                 rule_name: Some(source),
                 occurred_at: Timestamp::now(),
+                process: None,
             };
             let _ = store.insert_event(&event);
             return;

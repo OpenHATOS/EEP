@@ -247,6 +247,12 @@ fn format_events(events: &[SecurityEvent], as_json: bool) -> Result<String, serd
             "[{}] {:?} {:?} — {} ({})",
             ev.occurred_at, ev.severity, ev.kind, ev.summary, ev.target
         );
+        if let Some(proc_ctx) = &ev.process {
+            let _ = writeln!(out, "  lineage: {}", proc_ctx.lineage);
+            if let Some(sha) = &proc_ctx.process.sha256 {
+                let _ = writeln!(out, "  sha256: {sha}");
+            }
+        }
     }
     Ok(out.trim_end().to_owned())
 }
@@ -476,6 +482,7 @@ mod tests {
                 dns_filter_active: true,
                 dns_bypass_protection_active: true,
                 download_watcher_active: true,
+                process_monitor_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

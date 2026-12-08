@@ -65,6 +65,9 @@ pub struct EngineHealth {
     pub dns_bypass_protection_active: bool,
     /// Whether the on-download file watcher is active.
     pub download_watcher_active: bool,
+    /// Whether the kernel process execution & lineage telemetry monitor is active.
+    #[serde(default)]
+    pub process_monitor_active: bool,
     /// Directories currently watched for downloaded files.
     pub watched_dirs: Vec<String>,
 }
@@ -201,6 +204,45 @@ pub enum EventKind {
     FeedUpdated,
     /// A threat intelligence feed update failed verification or parsing and rolled back.
     FeedRollback,
+    /// A suspicious parent-child process execution chain or anomalous binary launch was observed.
+    SuspiciousProcessChain,
+}
+
+/// Metadata for a single process observed by the runtime telemetry monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessNode {
+    /// OS process identifier (`PID`).
+    pub pid: u32,
+    /// Parent process identifier (`PPID`).
+    pub ppid: u32,
+    /// Real user ID owning the process, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// Kernel task name (`comm`).
+    pub comm: String,
+    /// Resolved executable path (e.g., `/usr/bin/bash`), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    /// Command-line invocation string, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline: Option<String>,
+    /// Hex-encoded SHA-256 digest of the executable, if computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Timestamp when the process event was captured.
+    pub started_at: Timestamp,
+}
+
+/// Parent-child process lineage context attached to process-related [`SecurityEvent`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessContext {
+    /// Leaf process that triggered the event.
+    pub process: ProcessNode,
+    /// Ordered ancestor chain from root-most observed ancestor down to the immediate parent.
+    #[serde(default)]
+    pub ancestors: Vec<ProcessNode>,
+    /// Human-readable lineage summary (`root -> parent (ppid) -> child (pid)`).
+    pub lineage: String,
 }
 
 /// Persisted security event displayed in `eep-cli` and `eep-gui`.
@@ -220,6 +262,9 @@ pub struct SecurityEvent {
     pub rule_name: Option<String>,
     /// Timestamp when the event occurred.
     pub occurred_at: Timestamp,
+    /// Correlated process execution and parent-child lineage context, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessContext>,
 }
 
 /// Paginated insertion-order slice of security events returned by the local event feed.
@@ -421,6 +466,7 @@ mod tests {
                 dns_filter_active: true,
                 dns_bypass_protection_active: true,
                 download_watcher_active: true,
+                process_monitor_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

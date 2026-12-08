@@ -238,6 +238,7 @@ mod tests {
                 dns_filter_active: healthy,
                 dns_bypass_protection_active: healthy,
                 download_watcher_active: healthy,
+                process_monitor_active: healthy,
                 watched_dirs: Vec::new(),
             },
             feed_stats: FeedStats::default(),

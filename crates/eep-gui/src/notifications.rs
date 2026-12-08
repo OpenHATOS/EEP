@@ -57,6 +57,7 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
         EventKind::FileRestored => ("File Restored from Quarantine", "security-medium"),
         EventKind::FeedUpdated => ("Threat Feeds Updated", "software-update-available"),
         EventKind::FeedRollback => ("Threat Feed Rollback", "dialog-warning"),
+        EventKind::SuspiciousProcessChain => ("Suspicious Process Chain", "dialog-warning"),
     };
 
     let urgency = NotificationUrgency::from(event.severity);
@@ -67,6 +68,10 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
     };
 
     let mut body = format!("{}\nTarget: {}", event.summary, event.target);
+    if let Some(proc_ctx) = &event.process {
+        body.push_str("\nLineage: ");
+        body.push_str(&proc_ctx.lineage);
+    }
     if let Some(rule) = &event.rule_name {
         body.push_str("\nRule: ");
         body.push_str(rule);
@@ -97,6 +102,7 @@ const fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::FileRestored => "file_restored",
         EventKind::FeedUpdated => "feed_updated",
         EventKind::FeedRollback => "feed_rollback",
+        EventKind::SuspiciousProcessChain => "suspicious_process_chain",
     }
 }
 
@@ -312,6 +318,7 @@ mod tests {
             target: target.to_owned(),
             rule_name: Some("test_rule".to_owned()),
             occurred_at: Timestamp::now(),
+            process: None,
         }
     }
 

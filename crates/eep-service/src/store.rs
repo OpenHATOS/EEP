@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use eep_core::{
-    AlertSeverity, EventKind, EventPage, PolicyRule, QuarantineEntry, RuleAction, RuleKind,
-    SecurityEvent,
+    AlertSeverity, EventKind, EventPage, PolicyRule, ProcessContext, QuarantineEntry, RuleAction,
+    RuleKind, SecurityEvent,
 };
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
@@ -88,7 +88,8 @@ impl Store {
                 summary TEXT NOT NULL,
                 target TEXT NOT NULL,
                 rule_name TEXT,
-                occurred_at TEXT NOT NULL
+                occurred_at TEXT NOT NULL,
+                process_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC);
 
@@ -112,6 +113,15 @@ impl Store {
             );
             ",
         )?;
+        let mut stmt = conn.prepare("PRAGMA table_info(events)")?;
+        let has_process_json = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "process_json");
+        if !has_process_json {
+            conn.execute("ALTER TABLE events ADD COLUMN process_json TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -126,9 +136,15 @@ impl Store {
             .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         let severity = serde_json::to_string(&event.severity)
             .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+        let process_json = event
+            .process
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         conn.execute(
-            "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 event.id.to_string(),
                 kind,
@@ -137,11 +153,16 @@ impl Store {
                 event.target,
                 event.rule_name,
                 event.occurred_at.to_string(),
+                process_json,
             ],
         )?;
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "maps 8 SQLite event columns directly into SecurityEvent"
+    )]
     fn decode_event_row(
         id_str: &str,
         kind_str: &str,
@@ -150,6 +171,7 @@ impl Store {
         target: String,
         rule_name: Option<String>,
         ts_str: &str,
+        process_json: Option<&str>,
     ) -> Result<SecurityEvent, StoreError> {
         let id = Uuid::parse_str(id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         let kind: EventKind =
@@ -159,6 +181,10 @@ impl Store {
         let occurred_at: Timestamp = ts_str
             .parse()
             .map_err(|e: jiff::Error| StoreError::CorruptRecord(e.to_string()))?;
+        let process: Option<ProcessContext> = process_json
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         Ok(SecurityEvent {
             id,
             kind,
@@ -167,6 +193,7 @@ impl Store {
             target,
             rule_name,
             occurred_at,
+            process,
         })
     }
 
@@ -179,7 +206,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT id, kind, severity, summary, target, rule_name, occurred_at
+            "SELECT id, kind, severity, summary, target, rule_name, occurred_at, process_json
              FROM events
              ORDER BY occurred_at DESC
              LIMIT ?1",
@@ -192,16 +219,32 @@ impl Store {
             let target: String = row.get(4)?;
             let rule_name: Option<String> = row.get(5)?;
             let ts_str: String = row.get(6)?;
+            let process_json: Option<String> = row.get(7)?;
             Ok((
-                id_str, kind_str, sev_str, summary, target, rule_name, ts_str,
+                id_str,
+                kind_str,
+                sev_str,
+                summary,
+                target,
+                rule_name,
+                ts_str,
+                process_json,
             ))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id_str, kind_str, sev_str, summary, target, rule_name, ts_str) = row?;
+            let (id_str, kind_str, sev_str, summary, target, rule_name, ts_str, process_json) =
+                row?;
             out.push(Self::decode_event_row(
-                &id_str, &kind_str, &sev_str, summary, target, rule_name, &ts_str,
+                &id_str,
+                &kind_str,
+                &sev_str,
+                summary,
+                target,
+                rule_name,
+                &ts_str,
+                process_json.as_deref(),
             )?);
         }
         Ok(out)
@@ -231,7 +274,7 @@ impl Store {
         let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at
+            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at, process_json
              FROM events
              WHERE rowid > ?1
              ORDER BY rowid ASC
@@ -246,19 +289,36 @@ impl Store {
             let target: String = row.get(5)?;
             let rule_name: Option<String> = row.get(6)?;
             let ts_str: String = row.get(7)?;
+            let process_json: Option<String> = row.get(8)?;
             Ok((
-                seq, id_str, kind_str, sev_str, summary, target, rule_name, ts_str,
+                seq,
+                id_str,
+                kind_str,
+                sev_str,
+                summary,
+                target,
+                rule_name,
+                ts_str,
+                process_json,
             ))
         })?;
 
         let mut events = Vec::new();
         let mut next_cursor = after_seq;
         for row in rows {
-            let (seq, id_str, kind_str, sev_str, summary, target, rule_name, ts_str) = row?;
+            let (seq, id_str, kind_str, sev_str, summary, target, rule_name, ts_str, process_json) =
+                row?;
             let seq_u64 = u64::try_from(seq).unwrap_or(next_cursor);
             next_cursor = next_cursor.max(seq_u64);
             events.push(Self::decode_event_row(
-                &id_str, &kind_str, &sev_str, summary, target, rule_name, &ts_str,
+                &id_str,
+                &kind_str,
+                &sev_str,
+                summary,
+                target,
+                rule_name,
+                &ts_str,
+                process_json.as_deref(),
             )?);
         }
         Ok(EventPage {
@@ -468,6 +528,7 @@ mod tests {
             target: "malware.test.invalid".to_owned(),
             rule_name: Some("baseline_feed".to_owned()),
             occurred_at: Timestamp::now(),
+            process: None,
         };
         store.insert_event(&event).expect("insert event");
         let events = store.list_events(10).expect("list events");
@@ -507,6 +568,7 @@ mod tests {
                 target: format!("host-{idx}.invalid"),
                 rule_name: None,
                 occurred_at,
+                process: None,
             };
             store.insert_event(&event).expect("insert event");
         }
@@ -532,5 +594,55 @@ mod tests {
             .expect("page 3");
         assert_eq!(page3.events.len(), 0);
         assert_eq!(page3.next_cursor, 4);
+    }
+
+    #[test]
+    fn events_process_context_round_trip() {
+        let store = Store::open_in_memory().expect("in-memory sqlite");
+        let now = Timestamp::now();
+        let node = eep_core::ProcessNode {
+            pid: 4242,
+            ppid: 1000,
+            uid: Some(1000),
+            comm: "bash".to_owned(),
+            exe: Some("/usr/bin/bash".to_owned()),
+            cmdline: Some("bash -i".to_owned()),
+            sha256: Some("deadbeef".to_owned()),
+            started_at: now,
+        };
+        let parent = eep_core::ProcessNode {
+            pid: 1000,
+            ppid: 1,
+            uid: Some(1000),
+            comm: "firefox".to_owned(),
+            exe: Some("/usr/lib64/firefox/firefox".to_owned()),
+            cmdline: None,
+            sha256: None,
+            started_at: now,
+        };
+        let ctx = ProcessContext {
+            process: node,
+            ancestors: vec![parent],
+            lineage: "firefox (1000) -> bash (4242)".to_owned(),
+        };
+        let event = SecurityEvent {
+            id: Uuid::new_v4(),
+            kind: EventKind::SuspiciousProcessChain,
+            severity: AlertSeverity::Critical,
+            summary: "Browser spawned interactive shell".to_owned(),
+            target: "/usr/bin/bash".to_owned(),
+            rule_name: Some("browser_spawns_shell".to_owned()),
+            occurred_at: now,
+            process: Some(ctx.clone()),
+        };
+        store.insert_event(&event).expect("insert process event");
+
+        let listed = store.list_events(10).expect("list events");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].process, Some(ctx.clone()));
+
+        let feed = store.list_events_after(0, 10).expect("list feed");
+        assert_eq!(feed.events.len(), 1);
+        assert_eq!(feed.events[0].process, Some(ctx));
     }
 }

@@ -68,6 +68,7 @@ pub fn quarantine_file(
         target: report.path.clone(),
         rule_name: Some(rule_name),
         occurred_at: Timestamp::now(),
+        process: None,
     };
     let _ = store.insert_event(&event);
 
@@ -101,6 +102,7 @@ pub fn restore_entry(id: Uuid, store: &Store) -> Result<QuarantineEntry, Quarant
         target: entry.original_path.clone(),
         rule_name: Some(entry.rule_name.clone()),
         occurred_at: Timestamp::now(),
+        process: None,
     };
     let _ = store.insert_event(&event);
 
