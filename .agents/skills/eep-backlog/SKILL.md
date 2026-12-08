@@ -49,11 +49,7 @@ and assign it to the appropriate milestone.
   - Regression-test-first for bug fixes; no panics on untrusted input.
 - Run `just ci` (`fmt-check`, `clippy -D warnings`, `doc -D warnings`, `test`,
   `deny`, `audit`, `vet`, `zizmor`, `maturity`) and relevant focused checks.
-- For changes touching `eep-service` networking (`nftables`, DNS filter,
-  `systemd-resolved`), file watching/scanning, quarantine, Polkit, or Fedora
-  systemd units, run functional tests **strictly inside the isolated Fedora 45
-  QEMU/KVM VM** via `just vm-test` — never mutate the dev workstation's
-  firewall, DNS, or systemd state.
+- Run **all functional and end-to-end tests** strictly inside isolated VMs (via `just vm-test`), **never** directly on the dev workstation. Only unit tests and static/build checks (`just ci`) run on the host; never mutate the dev workstation's firewall, DNS, systemd, or user-session state.
 - For changes touching `web/` or `deploy/helm/`, also verify `just
   web-generate` (and `npm audit`) or `just helm-check`.
 - Freeze the candidate for independent review when using the Sheepdog
