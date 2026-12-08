@@ -30,10 +30,11 @@ use eep_client::ApiClient;
 use eep_core::{
     AlertSeverity, CreateRuleRequest, CreateSnapshotRequest, DEFAULT_DATA_DIR,
     DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest,
-    EndpointHeartbeat, EngineHealth, EventKind, EventPage, FeedStats, IsolationRequest, PolicyRule,
-    ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry, RestoreRequest,
-    RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, ScanRequest,
-    ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest, SnapshotRecord,
+    EndpointHeartbeat, EngineHealth, EventKind, EventPage, FeedStats, IsolationRequest,
+    PersistenceEntry, PolicyRule, ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry,
+    RestoreRequest, RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind,
+    ScanReport, ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
+    SnapshotRecord,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -123,6 +124,14 @@ pub struct ServiceConfig {
     /// Enable ransomware canary decoy files and entropy-burst detection.
     #[arg(long, env = "EEP_ENABLE_RANSOMWARE_GUARD", default_value_t = false)]
     pub enable_ransomware_guard: bool,
+
+    /// Enable periodic Linux persistence foothold auditing (`systemd`, autostart, `cron`, `ld.so.preload`, `SSH`, shell profiles).
+    #[arg(long, env = "EEP_ENABLE_PERSISTENCE_AUDITOR", default_value_t = false)]
+    pub enable_persistence_auditor: bool,
+
+    /// Interval in seconds between Linux persistence audit scans.
+    #[arg(long, env = "EEP_PERSISTENCE_INTERVAL_SECS", default_value_t = 60)]
+    pub persistence_interval_secs: u64,
 
     /// Directories in which to deploy ransomware canaries (defaults to `/home/*/{Documents,Desktop}`).
     #[arg(long = "canary-dir")]
@@ -572,6 +581,7 @@ pub fn build_router(state: ServiceState) -> Router {
             get(get_snapshots).post(post_snapshot),
         )
         .route("/api/v1/rollback/restore", post(post_rollback_restore))
+        .route("/api/v1/persistence", get(get_persistence))
         .with_state(state)
         .layer(middleware)
 }
@@ -660,6 +670,16 @@ async fn get_snapshots(
         .map_err(|e| ServiceError::Internal(e.to_string()))?
         .map_err(ServiceError::Internal)?;
     Ok(Json(snaps))
+}
+
+async fn get_persistence(
+    State(state): State<ServiceState>,
+) -> Result<Json<Vec<PersistenceEntry>>, ServiceError> {
+    let entries = state
+        .store
+        .list_persistence_baseline()
+        .map_err(|e| ServiceError::Internal(e.to_string()))?;
+    Ok(Json(entries))
 }
 
 async fn post_snapshot(
@@ -1084,26 +1104,13 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
         }
     }
 
-    // 4b. Start kernel process execution & lineage telemetry monitor if enabled.
+    // 4b-d. Start runtime behavioral detection engines if enabled.
     let proc_monitor_handle = start_process_monitor(&config, &state).await;
-
-    // 4c. Start ransomware canary & entropy-burst guard if enabled.
     start_ransomware_guard(&config, &state, &shutdown_rx, &mut bg_tasks).await;
+    start_persistence_auditor(&config, &state, &shutdown_rx, &mut bg_tasks).await;
 
     // 5. Optional upstream API heartbeat loop (omitted in local-only mode).
-    if state.api_client.is_some() {
-        let sync_state = state.clone();
-        let interval = Duration::from_secs(config.sync_interval_secs.max(5));
-        bg_tasks.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            loop {
-                ticker.tick().await;
-                let _ = sync_state.sync_once().await;
-            }
-        }));
-    } else {
-        info!("running in local-only mode (no upstream API configured)");
-    }
+    start_upstream_sync_loop(&config, &state, &mut bg_tasks);
 
     // 6. Serve control API over Unix domain socket (default) or optional TCP loopback.
     let app = build_router(state.clone());
@@ -1163,6 +1170,52 @@ async fn start_process_monitor(
             None
         }
     }
+}
+
+fn start_upstream_sync_loop(
+    config: &ServiceConfig,
+    state: &ServiceState,
+    bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    if state.api_client.is_some() {
+        let sync_state = state.clone();
+        let interval = Duration::from_secs(config.sync_interval_secs.max(5));
+        bg_tasks.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                ticker.tick().await;
+                let _ = sync_state.sync_once().await;
+            }
+        }));
+    } else {
+        info!("running in local-only mode (no upstream API configured)");
+    }
+}
+
+async fn start_persistence_auditor(
+    config: &ServiceConfig,
+    state: &ServiceState,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+    bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    if !config.enable_persistence_auditor {
+        return;
+    }
+    let interval_secs = config.persistence_interval_secs.max(1);
+    {
+        let mut inner = state.inner.write().await;
+        inner.engine_health.persistence_auditor_active = true;
+    }
+    let store = state.store.clone();
+    let rx = shutdown_rx.clone();
+    bg_tasks.push(tokio::spawn(async move {
+        detection::persistence::run_persistence_auditor(
+            store,
+            std::time::Duration::from_secs(interval_secs),
+            rx,
+        )
+        .await;
+    }));
 }
 
 async fn start_ransomware_guard(
@@ -1274,6 +1327,8 @@ mod tests {
             enable_watcher: false,
             enable_process_monitor: false,
             enable_ransomware_guard: false,
+            enable_persistence_auditor: false,
+            persistence_interval_secs: 60,
             canary_dirs: Vec::new(),
             snapshot_source: PathBuf::from("/tmp"),
             max_snapshots: 24,

@@ -74,6 +74,9 @@ pub struct EngineHealth {
     /// Whether Btrfs snapshot-backed rollback is available on the host.
     #[serde(default)]
     pub btrfs_rollback_available: bool,
+    /// Whether periodic Linux persistence auditing is active.
+    #[serde(default)]
+    pub persistence_auditor_active: bool,
     /// Directories currently watched for downloaded files.
     pub watched_dirs: Vec<String>,
 }
@@ -216,6 +219,8 @@ pub enum EventKind {
     RansomwareCanaryTripped,
     /// Rapid high-entropy writes or mass renames indicative of ransomware encryption were detected.
     RansomwareEntropyBurst,
+    /// A Linux persistence vector was added or modified.
+    PersistenceChanged,
 }
 
 /// Metadata for a single process observed by the runtime telemetry monitor.
@@ -505,6 +510,53 @@ impl ProblemDetails {
     }
 }
 
+/// Category of Linux persistence foothold monitored by the persistence auditor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistenceVector {
+    /// Systemd service or timer unit file.
+    SystemdUnit,
+    /// XDG desktop autostart entry (`~/.config/autostart/*.desktop` or `/etc/xdg/autostart/*.desktop`).
+    UserAutostart,
+    /// System or user cron table / cron directory entry.
+    CronJob,
+    /// Dynamic linker preload configuration (`/etc/ld.so.preload`).
+    LdPreload,
+    /// OpenSSH `authorized_keys` file.
+    SshAuthorizedKey,
+    /// Shell startup profile (`/etc/profile`, `/etc/profile.d/*`, `~/.bashrc`, etc.).
+    ShellProfile,
+}
+
+impl std::fmt::Display for PersistenceVector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::SystemdUnit => "systemd_unit",
+            Self::UserAutostart => "user_autostart",
+            Self::CronJob => "cron_job",
+            Self::LdPreload => "ld_preload",
+            Self::SshAuthorizedKey => "ssh_authorized_key",
+            Self::ShellProfile => "shell_profile",
+        };
+        f.write_str(label)
+    }
+}
+
+/// Snapshot of a discovered Linux persistence entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistenceEntry {
+    /// Persistence mechanism category.
+    pub vector: PersistenceVector,
+    /// Canonical or normalized path to the persistence artifact.
+    pub path: String,
+    /// Hex-encoded SHA-256 digest of the artifact contents.
+    pub sha256: String,
+    /// Short human-readable summary (e.g. `Exec=` target or line count).
+    pub summary: String,
+    /// Timestamp when this entry was last observed.
+    pub detected_at: Timestamp,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +577,7 @@ mod tests {
                 process_monitor_active: true,
                 ransomware_guard_active: true,
                 btrfs_rollback_available: true,
+                persistence_auditor_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

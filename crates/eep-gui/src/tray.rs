@@ -241,6 +241,7 @@ mod tests {
                 process_monitor_active: healthy,
                 ransomware_guard_active: healthy,
                 btrfs_rollback_available: healthy,
+                persistence_auditor_active: healthy,
                 watched_dirs: Vec::new(),
             },
             feed_stats: FeedStats::default(),

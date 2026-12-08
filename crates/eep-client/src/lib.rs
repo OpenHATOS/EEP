@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use eep_core::{
     CreateRuleRequest, CreateSnapshotRequest, DnsBypassProtectionRequest, EndpointHeartbeat,
-    EndpointRecord, EventPage, FeedStats, FleetStatus, IsolationRequest, PolicyRule, ProcessNode,
-    QuarantineEntry, RestoreRequest, RollbackRestoreRequest, RollbackRestoreResponse, ScanReport,
-    ScanRequest, SecurityEvent, ServiceStatus, SnapshotRecord,
+    EndpointRecord, EventPage, FeedStats, FleetStatus, IsolationRequest, PersistenceEntry,
+    PolicyRule, ProcessNode, QuarantineEntry, RestoreRequest, RollbackRestoreRequest,
+    RollbackRestoreResponse, ScanReport, ScanRequest, SecurityEvent, ServiceStatus, SnapshotRecord,
 };
 use thiserror::Error;
 use url::Url;
@@ -288,6 +288,21 @@ impl LocalServiceClient {
         let response = self
             .http
             .get(self.endpoint("api/v1/rollback/snapshots")?)
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        Ok(response.json().await?)
+    }
+
+    /// Lists monitored Linux persistence baseline entries discovered by `eep-service`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service is unreachable or returns a non-2xx status.
+    pub async fn list_persistence(&self) -> Result<Vec<PersistenceEntry>, ClientError> {
+        let response = self
+            .http
+            .get(self.endpoint("api/v1/persistence")?)
             .send()
             .await?;
         let response = check_status(response).await?;
