@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use eep_core::{
-    AlertSeverity, EventKind, EventPage, PolicyRule, ProcessContext, QuarantineEntry, RuleAction,
-    RuleKind, SecurityEvent,
+    AlertSeverity, EventKind, EventPage, PersistenceEntry, PersistenceVector, PolicyRule,
+    ProcessContext, QuarantineEntry, RuleAction, RuleKind, SecurityEvent,
 };
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
@@ -110,6 +110,14 @@ impl Store {
                 action TEXT NOT NULL,
                 reason TEXT,
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS persistence_baseline (
+                path TEXT PRIMARY KEY,
+                vector TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                detected_at TEXT NOT NULL
             );
             ",
         )?;
@@ -510,6 +518,90 @@ impl Store {
         let affected = conn.execute("DELETE FROM rules WHERE id = ?1", params![id.to_string()])?;
         Ok(affected > 0)
     }
+
+    /// Lists all persisted Linux persistence baseline entries ordered by path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding fails.
+    pub fn list_persistence_baseline(&self) -> Result<Vec<PersistenceEntry>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT vector, path, sha256, summary, detected_at
+             FROM persistence_baseline
+             ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let vector_raw: String = row.get(0)?;
+            let path: String = row.get(1)?;
+            let sha256: String = row.get(2)?;
+            let summary: String = row.get(3)?;
+            let detected_at_raw: String = row.get(4)?;
+            Ok((vector_raw, path, sha256, summary, detected_at_raw))
+        })?;
+
+        let mut entries = Vec::new();
+        for row in rows {
+            let (vector_raw, path, sha256, summary, detected_at_raw) = row?;
+            let vector = parse_persistence_vector(&vector_raw)?;
+            let detected_at = detected_at_raw
+                .parse()
+                .map_err(|err| StoreError::CorruptRecord(format!("detected_at: {err}")))?;
+            entries.push(PersistenceEntry {
+                vector,
+                path,
+                sha256,
+                summary,
+                detected_at,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Atomically replaces the stored Linux persistence baseline with `entries`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the SQLite transaction fails.
+    pub fn replace_persistence_baseline(
+        &self,
+        entries: &[PersistenceEntry],
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM persistence_baseline", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO persistence_baseline (path, vector, sha256, summary, detected_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for entry in entries {
+                stmt.execute(params![
+                    entry.path,
+                    entry.vector.to_string(),
+                    entry.sha256,
+                    entry.summary,
+                    entry.detected_at.to_string(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn parse_persistence_vector(raw: &str) -> Result<PersistenceVector, StoreError> {
+    match raw {
+        "systemd_unit" => Ok(PersistenceVector::SystemdUnit),
+        "user_autostart" => Ok(PersistenceVector::UserAutostart),
+        "cron_job" => Ok(PersistenceVector::CronJob),
+        "ld_preload" => Ok(PersistenceVector::LdPreload),
+        "ssh_authorized_key" => Ok(PersistenceVector::SshAuthorizedKey),
+        "shell_profile" => Ok(PersistenceVector::ShellProfile),
+        other => Err(StoreError::CorruptRecord(format!(
+            "unknown persistence vector: {other}"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -644,5 +736,40 @@ mod tests {
         let feed = store.list_events_after(0, 10).expect("list feed");
         assert_eq!(feed.events.len(), 1);
         assert_eq!(feed.events[0].process, Some(ctx));
+    }
+
+    #[test]
+    fn persistence_baseline_round_trips_and_replaces() {
+        let store = Store::open_in_memory().expect("in-memory sqlite");
+        let now = Timestamp::now();
+        let initial = vec![PersistenceEntry {
+            vector: PersistenceVector::UserAutostart,
+            path: "/home/alice/.config/autostart/evil.desktop".to_owned(),
+            sha256: "abc123".to_owned(),
+            summary: "Exec=/tmp/evil".to_owned(),
+            detected_at: now,
+        }];
+        store
+            .replace_persistence_baseline(&initial)
+            .expect("insert baseline");
+        let loaded = store
+            .list_persistence_baseline()
+            .expect("list persistence baseline");
+        assert_eq!(loaded, initial);
+
+        let updated = vec![PersistenceEntry {
+            vector: PersistenceVector::LdPreload,
+            path: "/etc/ld.so.preload".to_owned(),
+            sha256: "def456".to_owned(),
+            summary: "/tmp/libhook.so".to_owned(),
+            detected_at: now,
+        }];
+        store
+            .replace_persistence_baseline(&updated)
+            .expect("replace baseline");
+        let reloaded = store
+            .list_persistence_baseline()
+            .expect("reload persistence baseline");
+        assert_eq!(reloaded, updated);
     }
 }

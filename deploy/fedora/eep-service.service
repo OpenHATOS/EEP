@@ -15,7 +15,8 @@ ExecStart=/usr/local/bin/eep-service \
     --manage-resolved \
     --enable-watcher \
     --enable-process-monitor \
-    --enable-ransomware-guard
+    --enable-ransomware-guard \
+    --enable-persistence-auditor
 Restart=on-failure
 RestartSec=3
 RuntimeDirectory=eep

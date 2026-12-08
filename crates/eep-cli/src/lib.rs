@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 use eep_client::{ClientError, LocalServiceClient};
 use eep_core::{
-    CreateRuleRequest, DEFAULT_LOCAL_SOCKET_PATH, FeedStats, PolicyRule, QuarantineEntry,
-    RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, SecurityEvent, ServiceStatus,
-    SnapshotRecord,
+    CreateRuleRequest, DEFAULT_LOCAL_SOCKET_PATH, FeedStats, PersistenceEntry, PolicyRule,
+    QuarantineEntry, RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, SecurityEvent,
+    ServiceStatus, SnapshotRecord,
 };
 use uuid::Uuid;
 
@@ -111,6 +111,8 @@ pub enum Command {
         #[command(subcommand)]
         action: RollbackCommand,
     },
+    /// List monitored Linux persistence footholds (`systemd`, autostart, `cron`, `ld.so.preload`, `SSH`, profiles).
+    Persistence,
 }
 
 /// Btrfs snapshot rollback subcommands.
@@ -478,6 +480,7 @@ pub async fn execute(cli: &Cli) -> Result<String, ClientError> {
         Command::Isolate => format_status(&client.set_isolation(true).await?, cli.json),
         Command::Unisolate => format_status(&client.set_isolation(false).await?, cli.json),
         Command::Rollback { action } => execute_rollback(&client, action, cli.json).await?,
+        Command::Persistence => format_persistence(&client.list_persistence().await?, cli.json),
     };
 
     Ok(formatted.unwrap_or_else(|err| format!("format error: {err}")))
@@ -507,6 +510,27 @@ async fn execute_rollback(
             Ok(format_rollback_restore(&res, as_json))
         }
     }
+}
+
+fn format_persistence(
+    entries: &[PersistenceEntry],
+    as_json: bool,
+) -> Result<String, serde_json::Error> {
+    if as_json {
+        return serde_json::to_string_pretty(entries);
+    }
+    if entries.is_empty() {
+        return Ok("No persistence baseline entries recorded.".to_owned());
+    }
+    let mut out = String::new();
+    for entry in entries {
+        let _ = writeln!(
+            out,
+            "[{}] {} ({}) - {}",
+            entry.vector, entry.path, entry.sha256, entry.summary
+        );
+    }
+    Ok(out.trim_end().to_owned())
 }
 
 #[cfg(test)]
@@ -571,6 +595,7 @@ mod tests {
                 process_monitor_active: true,
                 ransomware_guard_active: true,
                 btrfs_rollback_available: true,
+                persistence_auditor_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

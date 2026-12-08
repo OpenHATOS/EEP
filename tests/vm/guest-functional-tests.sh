@@ -264,7 +264,51 @@ test "$(cat /home/eep/Documents/btrfs-rollback-test.txt)" = "OpenHATOS intact do
 rm -f /home/eep/Documents/btrfs-rollback-test.txt
 echo "Btrfs snapshot rollback verified (${SNAP_ID})."
 
-echo "=== [12/12] Verify clean service teardown (nftables + systemd-resolved) ==="
+echo "=== [12/13] Verify Linux persistence foothold auditing ==="
+sudo mkdir -p /etc/systemd/system/eep-service.service.d
+printf '[Service]\nEnvironment=EEP_PERSISTENCE_INTERVAL_SECS=2\n' | sudo tee /etc/systemd/system/eep-service.service.d/persistence-fast.conf >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl restart eep-service.service
+for _ in $(seq 1 30); do
+    if [[ -S /run/eep/eep.sock ]] && eep-cli status --json >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5
+done
+eep-cli status --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["engine_health"]["persistence_auditor_active"] is True, s
+'
+mkdir -p /home/eep/.config/autostart
+printf '[Desktop Entry]\nType=Application\nName=EEP Persistence Test\nExec=/tmp/eep-persistence-test\n' > /home/eep/.config/autostart/eep-test-persistence.desktop
+FOUND_PERSISTENCE=0
+for _ in $(seq 1 20); do
+    if eep-cli events --limit 30 --json | python3 -c '
+import json, sys
+events = json.load(sys.stdin)
+sys.exit(0 if any(e["kind"] == "persistence_changed" and "eep-test-persistence.desktop" in e["target"] for e in events) else 1)
+'; then
+        FOUND_PERSISTENCE=1
+        break
+    fi
+    sleep 0.5
+done
+rm -f /home/eep/.config/autostart/eep-test-persistence.desktop
+sudo rm -f /etc/systemd/system/eep-service.service.d/persistence-fast.conf
+sudo systemctl daemon-reload
+if [[ "${FOUND_PERSISTENCE}" -ne 1 ]]; then
+    echo "FAIL: persistence_changed event not observed for new autostart .desktop entry" >&2
+    exit 1
+fi
+eep-cli persistence --json | python3 -c '
+import json, sys
+entries = json.load(sys.stdin)
+assert isinstance(entries, list), entries
+'
+echo "Linux persistence foothold auditing verified."
+
+echo "=== [13/13] Verify clean service teardown (nftables + systemd-resolved) ==="
 sudo systemctl stop eep-service.service
 sleep 0.5
 if sudo nft list table inet eep >/dev/null 2>&1; then
