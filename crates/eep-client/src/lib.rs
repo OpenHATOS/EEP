@@ -16,7 +16,7 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Errors returned by EEP clients.
 #[derive(Debug, Error)]

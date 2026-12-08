@@ -1,6 +1,10 @@
 //! Local IPC peer credential extraction (`SO_PEERCRED`) and Polkit authorization.
 
+use std::time::Duration;
+
 use tokio::process::Command;
+
+const PKCHECK_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Peer credentials extracted from a Unix domain socket connection via `SO_PEERCRED`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +121,11 @@ async fn authorize_polkit(action: PolkitAction, creds: Option<PeerCreds>) -> Res
     if peer.uid == 0 {
         return Ok(());
     }
-    let Some(pid) = peer.pid.filter(|&p| p > 0) else {
+    let Some(pid) = peer
+        .pid
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0)
+    else {
         return Err(format!(
             "missing peer PID for Polkit check `{}` (uid {})",
             action.action_id(),
@@ -125,10 +133,9 @@ async fn authorize_polkit(action: PolkitAction, creds: Option<PeerCreds>) -> Res
         ));
     };
 
-    let stat_path = format!("/proc/{pid}/stat");
-    let Ok(stat) = tokio::fs::read_to_string(&stat_path).await else {
+    let Ok(stat) = read_proc_stat(pid).await else {
         return Err(format!(
-            "unable to read `{stat_path}` for Polkit check `{}`",
+            "unable to read proc stat for PID {pid} during Polkit check `{}`",
             action.action_id()
         ));
     };
@@ -140,16 +147,25 @@ async fn authorize_polkit(action: PolkitAction, creds: Option<PeerCreds>) -> Res
     };
 
     let proc_arg = format!("{pid},{start_time},{}", peer.uid);
-    let output = Command::new("pkcheck")
-        .args([
-            "--action-id",
-            action.action_id(),
-            "--process",
-            &proc_arg,
-            "--allow-user-interaction",
-        ])
-        .output()
+    let mut cmd = Command::new("pkcheck");
+    cmd.args([
+        "--action-id",
+        action.action_id(),
+        "--process",
+        &proc_arg,
+        "--allow-user-interaction",
+    ])
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(PKCHECK_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| {
+            format!(
+                "Polkit authorization timed out for `{}` (uid {})",
+                action.action_id(),
+                peer.uid
+            )
+        })?
         .map_err(|e| format!("failed to execute pkcheck: {e}"))?;
 
     if output.status.success() {
@@ -161,6 +177,24 @@ async fn authorize_polkit(action: PolkitAction, creds: Option<PeerCreds>) -> Res
             peer.uid
         ))
     }
+}
+
+async fn read_proc_stat(pid: u32) -> std::io::Result<String> {
+    let mut entries = tokio::fs::read_dir("/proc").await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            == Some(pid)
+        {
+            return tokio::fs::read_to_string(entry.path().join("stat")).await;
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "process not found in /proc",
+    ))
 }
 
 /// Parses field 22 (`starttime`) from `/proc/<pid>/stat` without panicking.

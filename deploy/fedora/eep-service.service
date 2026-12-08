@@ -22,7 +22,6 @@ StateDirectory=eep
 StateDirectoryMode=0700
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER
 NoNewPrivileges=true
-PrivateTmp=true
 ProtectHome=false
 ProtectSystem=strict
 ProtectKernelTunables=true

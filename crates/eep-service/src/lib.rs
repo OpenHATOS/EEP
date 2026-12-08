@@ -461,7 +461,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(30),
+            Duration::from_secs(60),
         ));
 
     Router::new()
@@ -558,6 +558,7 @@ async fn post_restore(
 
     // Add SHA-256 allowlist rule BEFORE restoring so the download watcher won't re-quarantine it.
     if payload.allowlist_hash {
+        state.authorize(PolkitAction::ManagePolicy, creds).await?;
         let allow_rule = PolicyRule {
             id: Uuid::new_v4(),
             kind: RuleKind::Sha256,
