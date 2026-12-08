@@ -104,6 +104,9 @@ pub fn resolve_restore_paths(
     target_path: &Path,
 ) -> Result<(PathBuf, PathBuf), String> {
     validate_snapshot_id(snapshot_id)?;
+    if !target_path.is_absolute() {
+        return Err("target path must be absolute".to_owned());
+    }
 
     let canon_subvol = std::fs::canonicalize(source_subvol).map_err(|e| {
         format!(
@@ -146,6 +149,8 @@ pub fn resolve_restore_paths(
     }
 
     let snap_root = snapshot_dir.join(snapshot_id);
+    let canon_snap_root = std::fs::canonicalize(&snap_root)
+        .map_err(|e| format!("snapshot root `{}` invalid: {e}", snap_root.display()))?;
     let snap_file = snap_root.join(rel_path);
     let snap_meta = std::fs::symlink_metadata(&snap_file)
         .map_err(|e| format!("snapshot entry `{}` not found: {e}", snap_file.display()))?;
@@ -155,8 +160,13 @@ pub fn resolve_restore_paths(
             snap_file.display()
         ));
     }
+    let canon_snap_file = std::fs::canonicalize(&snap_file)
+        .map_err(|e| format!("failed to canonicalize snapshot entry: {e}"))?;
+    if canon_snap_file != canon_snap_root.join(rel_path) {
+        return Err("snapshot path resolves outside or via symlink within snapshot".to_owned());
+    }
 
-    Ok((snap_file, safe_target))
+    Ok((canon_snap_file, safe_target))
 }
 
 /// Manages rolling read-only Btrfs snapshots and file-level rollback for `source_subvol`.
@@ -187,7 +197,9 @@ impl BtrfsManager {
     pub fn is_available(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            is_btrfs_subvolume(&self.source_subvol) && btrfs_cli_available()
+            is_btrfs_subvolume(&self.source_subvol)
+                && dest_on_btrfs(&self.snapshot_dir)
+                && btrfs_cli_available()
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -223,12 +235,18 @@ impl BtrfsManager {
             if let Some(meta) = self.read_meta(id) {
                 records.push(meta);
             } else {
+                let fallback_ts = snap_path
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|st| Timestamp::try_from(st).ok())
+                    .unwrap_or(Timestamp::UNIX_EPOCH);
                 records.push(SnapshotRecord {
                     id: id.to_owned(),
                     source_subvolume: self.source_subvol.display().to_string(),
                     snapshot_path: snap_path.display().to_string(),
                     reason: None,
-                    created_at: Timestamp::now(),
+                    created_at: fallback_ts,
                     read_only: true,
                 });
             }
@@ -331,34 +349,15 @@ impl BtrfsManager {
             .open(&tmp_path)
             .map_err(|e| format!("failed to stage restore file: {e}"))?;
 
-        let mut buf = [0_u8; 8192];
-        let mut total_bytes = 0_u64;
-        loop {
-            let n = src
-                .read(&mut buf)
-                .map_err(|e| format!("failed to read snapshot file: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            if let Some(chunk) = buf.get(..n) {
-                dst.write_all(chunk)
-                    .map_err(|e| format!("failed to write staged restore file: {e}"))?;
-                total_bytes = total_bytes.saturating_add(n as u64);
-            }
-        }
-        let _ = dst.sync_all();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-            if let Ok(snap_meta) = src.metadata() {
-                let _ = dst.set_permissions(snap_meta.permissions());
-                let _ = chown(&tmp_path, Some(snap_meta.uid()), Some(snap_meta.gid()));
-            } else {
-                let _ = dst.set_permissions(std::fs::Permissions::from_mode(0o644));
-            }
-        }
+        let stage_res = copy_and_apply_metadata(&mut src, &mut dst);
         drop(dst);
+        let total_bytes = match stage_res {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
 
         if let Err(err) = std::fs::rename(&tmp_path, &safe_target) {
             let _ = std::fs::remove_file(&tmp_path);
@@ -436,6 +435,53 @@ fn is_btrfs_subvolume(path: &Path) -> bool {
         return false;
     };
     out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "btrfs"
+}
+
+#[cfg(target_os = "linux")]
+fn dest_on_btrfs(path: &Path) -> bool {
+    let mut cursor = Some(path);
+    while let Some(p) = cursor {
+        if p.exists() {
+            return is_btrfs_subvolume(p);
+        }
+        cursor = p.parent();
+    }
+    false
+}
+
+fn copy_and_apply_metadata(
+    src: &mut std::fs::File,
+    dst: &mut std::fs::File,
+) -> Result<u64, String> {
+    let mut buf = [0_u8; 8192];
+    let mut total_bytes = 0_u64;
+    loop {
+        let n = src
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read snapshot file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if let Some(chunk) = buf.get(..n) {
+            dst.write_all(chunk)
+                .map_err(|e| format!("failed to write staged restore file: {e}"))?;
+            total_bytes = total_bytes.saturating_add(n as u64);
+        }
+    }
+    dst.sync_all()
+        .map_err(|e| format!("failed to sync staged restore file: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, fchown};
+        let snap_meta = src
+            .metadata()
+            .map_err(|e| format!("failed to inspect snapshot file metadata: {e}"))?;
+        dst.set_permissions(snap_meta.permissions())
+            .map_err(|e| format!("failed to apply permissions on staged restore file: {e}"))?;
+        let _ = fchown(dst, Some(snap_meta.uid()), Some(snap_meta.gid()));
+    }
+    Ok(total_bytes)
 }
 
 #[cfg(target_os = "linux")]
