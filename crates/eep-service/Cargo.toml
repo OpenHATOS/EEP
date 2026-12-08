@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 axum.workspace = true
 clap.workspace = true
+ed25519-dalek.workspace = true
 eep-client.workspace = true
 eep-core.workspace = true
 hex.workspace = true

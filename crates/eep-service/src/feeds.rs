@@ -202,6 +202,36 @@ impl ThreatIndex {
         }
     }
 
+    /// Inserts a single IP/CIDR indicator into the feed set.
+    pub fn insert_ip_net(&mut self, net: IpNet) -> bool {
+        match net {
+            IpNet::V4(v4) => self.feed_ipv4.insert(v4),
+            IpNet::V6(v6) => self.feed_ipv6.insert(v6),
+        }
+    }
+
+    /// Inserts a normalized FQDN indicator into the feed map.
+    pub fn insert_fqdn(&mut self, fqdn: &str, source_name: &str) -> bool {
+        let normalized = normalize_fqdn(fqdn);
+        if normalized.is_empty() {
+            return false;
+        }
+        self.feed_fqdns
+            .insert(normalized, source_name.to_owned())
+            .is_none()
+    }
+
+    /// Inserts a lowercase SHA-256 hash indicator into the feed map.
+    pub fn insert_hash(&mut self, sha256: &str, rule_name: &str) -> bool {
+        let digest = sha256.trim().to_ascii_lowercase();
+        if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        self.feed_hashes
+            .insert(digest, rule_name.to_owned())
+            .is_none()
+    }
+
     /// Parses a newline-delimited IP/CIDR blocklist feed (ignoring `#` comments).
     pub fn ingest_ip_feed(&mut self, content: &str) -> usize {
         let mut added = 0;
