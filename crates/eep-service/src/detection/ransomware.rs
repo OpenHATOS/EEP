@@ -367,10 +367,12 @@ pub async fn run_ransomware_guard(
     state: ServiceState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let (tx, mut rx) = mpsc::channel::<Event>(256);
+    let (tx, mut rx) = mpsc::channel::<Event>(1024);
     let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res| {
-        if let Ok(event) = res {
-            let _ = tx.blocking_send(event);
+        if let Ok(event) = res
+            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(event)
+        {
+            warn!("ransomware watcher event queue full; dropping event");
         }
     })
     .map_err(|e| format!("failed to initialize ransomware watcher: {e}"))?;
