@@ -4,7 +4,7 @@ set -euo pipefail
 # Guest-side end-to-end functional test suite for OpenHATOS EEP on Fedora Workstation 45.
 # Executed strictly inside the ephemeral QEMU/KVM VM.
 
-echo "=== [1/7] Verify eep-service socket & status ==="
+echo "=== [1/8] Verify eep-service socket & status ==="
 for _ in $(seq 1 20); do
     if [[ -S /run/eep/eep.sock ]]; then
         break
@@ -24,11 +24,12 @@ s = json.load(sys.stdin)
 assert s["protection_status"] == "protected", s
 assert s["engine_health"]["nftables_active"] is True, s
 assert s["engine_health"]["dns_filter_active"] is True, s
+assert s["engine_health"]["dns_bypass_protection_active"] is True, s
 assert s["engine_health"]["download_watcher_active"] is True, s
 print("Status OK:", s["hostname"], s["feed_stats"])
 '
 
-echo "=== [2/7] Verify malicious IP blocking via nftables ==="
+echo "=== [2/8] Verify malicious IP blocking via nftables ==="
 sudo nft list set inet eep blocked_ipv4 | grep -q "203.0.113.10"
 if curl -sS --connect-timeout 2 http://203.0.113.10/ >/dev/null 2>&1; then
     echo "FAIL: connection to blocked IP 203.0.113.10 succeeded unexpectedly" >&2
@@ -36,7 +37,7 @@ if curl -sS --connect-timeout 2 http://203.0.113.10/ >/dev/null 2>&1; then
 fi
 echo "Blocked IP 203.0.113.10 rejected as expected."
 
-echo "=== [3/7] Verify malicious FQDN blocking via local DNS filter ==="
+echo "=== [3/8] Verify malicious FQDN blocking via local DNS filter ==="
 if resolvectl query malware.eep.example >/dev/null 2>&1; then
     echo "FAIL: malware.eep.example resolved unexpectedly" >&2
     exit 1
@@ -52,7 +53,33 @@ print("FQDN block event recorded.")
     exit 1
 fi
 
-echo "=== [4/7] Verify custom URL rule blocking ==="
+echo "=== [4/8] Verify DNS bypass protection (rogue DNS, DoT, DoH) ==="
+sudo nft list set inet eep blocked_doh_ipv4 | grep -q "1.1.1.1"
+if ! command -v dig >/dev/null 2>&1; then
+    sudo dnf install -y -q bind-utils
+fi
+if dig @1.1.1.1 fedoraproject.org +tries=1 +time=2 >/dev/null 2>&1; then
+    echo "FAIL: direct dig @1.1.1.1 succeeded unexpectedly" >&2
+    exit 1
+fi
+if curl -sS --connect-timeout 2 https://1.1.1.1/dns-query >/dev/null 2>&1; then
+    echo "FAIL: direct DoH request to 1.1.1.1 succeeded unexpectedly" >&2
+    exit 1
+fi
+resolvectl query fedoraproject.org >/dev/null
+eep-cli dns-bypass disable --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["engine_health"]["dns_bypass_protection_active"] is False, s
+'
+eep-cli dns-bypass enable --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["engine_health"]["dns_bypass_protection_active"] is True, s
+'
+echo "DNS bypass protection verified (direct dig/DoH blocked, system DNS OK, toggle OK)."
+
+echo "=== [5/8] Verify custom URL rule blocking ==="
 eep-cli rules block url "http://dropper.eep.example/stage1.bin" --reason "vm-test"
 if resolvectl query dropper.eep.example >/dev/null 2>&1; then
     echo "FAIL: dropper.eep.example resolved unexpectedly" >&2
@@ -60,7 +87,7 @@ if resolvectl query dropper.eep.example >/dev/null 2>&1; then
 fi
 echo "Custom URL host dropper.eep.example blocked."
 
-echo "=== [5/7] Verify on-download file scanning & quarantine ==="
+echo "=== [6/8] Verify on-download file scanning & quarantine ==="
 mkdir -p "${HOME}/Downloads"
 SERVE_DIR="$(mktemp -d)"
 printf 'Benign Fedora Workstation document\n' > "${SERVE_DIR}/benign.txt"
@@ -90,14 +117,14 @@ print(entries[0]["id"])
 ')"
 echo "EICAR automatically quarantined with ID ${QUAR_ID}."
 
-echo "=== [6/7] Verify quarantine restore with SHA-256 allowlist ==="
+echo "=== [7/8] Verify quarantine restore with SHA-256 allowlist ==="
 eep-cli quarantine restore "${QUAR_ID}"
 sleep 1
 test -f "${HOME}/Downloads/eicar.com"
 rm -f "${HOME}/Downloads/eicar.com" "${HOME}/Downloads/benign.txt"
 echo "Quarantine restore verified."
 
-echo "=== [7/7] Verify clean service teardown (nftables + systemd-resolved) ==="
+echo "=== [8/8] Verify clean service teardown (nftables + systemd-resolved) ==="
 sudo systemctl stop eep-service.service
 sleep 0.5
 if sudo nft list table inet eep >/dev/null 2>&1; then

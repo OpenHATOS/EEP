@@ -94,6 +94,12 @@ pub enum Command {
         #[command(subcommand)]
         action: FeedsCommand,
     },
+    /// Enable or disable DNS bypass protection (blocking rogue DNS, `DoT`, and `DoH` egress).
+    DnsBypass {
+        /// DNS bypass protection action.
+        #[command(subcommand)]
+        action: DnsBypassCommand,
+    },
     /// Enable host network isolation on this endpoint.
     Isolate,
     /// Disable host network isolation and return to protected mode.
@@ -159,6 +165,15 @@ pub enum FeedsCommand {
     Update,
 }
 
+/// DNS bypass protection subcommands.
+#[derive(Debug, Subcommand)]
+pub enum DnsBypassCommand {
+    /// Block direct outbound DNS (53), `DoT` (853), and public `DoH` (443) egress.
+    Enable,
+    /// Disable DNS bypass egress blocking.
+    Disable,
+}
+
 /// Formats a [`ServiceStatus`] for human or JSON output.
 ///
 /// # Errors
@@ -177,6 +192,7 @@ pub fn format_status(status: &ServiceStatus, as_json: bool) -> Result<String, se
          Status          : {:?}\n\
          nftables Filter : {}\n\
          DNS Filter      : {}\n\
+         DNS Bypass Block: {}\n\
          Download Watch  : {} ({})\n\
          Threat Feeds    : {} IPs, {} FQDNs, {} hashes\n\
          Quarantined     : {}",
@@ -191,6 +207,11 @@ pub fn format_status(status: &ServiceStatus, as_json: bool) -> Result<String, se
             "inactive"
         },
         if status.engine_health.dns_filter_active {
+            "active"
+        } else {
+            "inactive"
+        },
+        if status.engine_health.dns_bypass_protection_active {
             "active"
         } else {
             "inactive"
@@ -385,6 +406,10 @@ pub async fn execute(cli: &Cli) -> Result<String, ClientError> {
         Command::Feeds { action } => match action {
             FeedsCommand::Update => format_feeds(&client.update_feeds().await?, cli.json),
         },
+        Command::DnsBypass { action } => {
+            let enabled = matches!(action, DnsBypassCommand::Enable);
+            format_status(&client.set_dns_bypass_protection(enabled).await?, cli.json)
+        }
         Command::Isolate => format_status(&client.set_isolation(true).await?, cli.json),
         Command::Unisolate => format_status(&client.set_isolation(false).await?, cli.json),
     };
@@ -418,6 +443,24 @@ mod tests {
                 }
             }
         ));
+
+        let enable_bypass =
+            Cli::try_parse_from(["eep-cli", "dns-bypass", "enable"]).expect("parse enable");
+        assert!(matches!(
+            enable_bypass.command,
+            Command::DnsBypass {
+                action: DnsBypassCommand::Enable
+            }
+        ));
+
+        let disable_bypass =
+            Cli::try_parse_from(["eep-cli", "dns-bypass", "disable"]).expect("parse disable");
+        assert!(matches!(
+            disable_bypass.command,
+            Command::DnsBypass {
+                action: DnsBypassCommand::Disable
+            }
+        ));
     }
 
     #[test]
@@ -431,6 +474,7 @@ mod tests {
             engine_health: EngineHealth {
                 nftables_active: true,
                 dns_filter_active: true,
+                dns_bypass_protection_active: true,
                 download_watcher_active: true,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
@@ -449,6 +493,7 @@ mod tests {
 
         let text = format_status(&status, false).expect("format text");
         assert!(text.contains("fedora-ws"));
+        assert!(text.contains("DNS Bypass Block: active"));
         assert!(text.contains("2 IPs, 2 FQDNs, 1 hashes"));
 
         let json = format_status(&status, true).expect("format json");

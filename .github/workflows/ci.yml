@@ -107,7 +107,7 @@ jobs:
           scanners: vuln,secret
           exit-code: "1"
           skip-dirs: target
-          version: "v0.60.0"
+          version: "v0.77.0"
 
   vet:
     name: Cargo Vet

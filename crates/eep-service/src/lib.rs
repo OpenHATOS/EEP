@@ -25,10 +25,10 @@ use clap::Parser;
 use eep_client::ApiClient;
 use eep_core::{
     AlertSeverity, CreateRuleRequest, DEFAULT_DATA_DIR, DEFAULT_DNS_LISTEN_ADDR,
-    DEFAULT_LOCAL_SOCKET_PATH, EndpointHeartbeat, EngineHealth, EventKind, FeedStats,
-    IsolationRequest, PolicyRule, ProblemDetails, ProtectionStatus, QuarantineEntry,
-    RestoreRequest, RuleAction, RuleKind, ScanReport, ScanRequest, ScanVerdict, SecurityEvent,
-    ServiceStatus,
+    DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest, EndpointHeartbeat, EngineHealth,
+    EventKind, FeedStats, IsolationRequest, PolicyRule, ProblemDetails, ProtectionStatus,
+    QuarantineEntry, RestoreRequest, RuleAction, RuleKind, ScanReport, ScanRequest, ScanVerdict,
+    SecurityEvent, ServiceStatus,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -74,6 +74,11 @@ pub struct ServiceConfig {
     /// Enable `nftables` outbound IP/CIDR blocking (`table inet eep`).
     #[arg(long, env = "EEP_ENABLE_NFTABLES", default_value_t = false)]
     pub enable_nftables: bool,
+
+    /// Block direct outbound DNS (port 53), `DoT` (port 853), and public `DoH` (port 443) egress
+    /// via `nftables` (exempting `eep-service`).
+    #[arg(long, env = "EEP_BLOCK_DNS_BYPASS", default_value_t = false)]
+    pub block_dns_bypass: bool,
 
     /// Enable local UDP DNS FQDN filter.
     #[arg(long, env = "EEP_ENABLE_DNS_FILTER", default_value_t = false)]
@@ -149,6 +154,7 @@ impl IntoResponse for ServiceError {
 pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     threats: Arc<RwLock<ThreatIndex>>,
+    nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
     store: Store,
     quarantine_dir: PathBuf,
     nftables_enabled: bool,
@@ -164,6 +170,7 @@ struct InnerState {
     os: String,
     protection_status: ProtectionStatus,
     engine_health: EngineHealth,
+    dns_bypass_protection: bool,
     api_connected: bool,
     last_sync_at: Option<Timestamp>,
 }
@@ -223,10 +230,12 @@ impl ServiceState {
                 os: std::env::consts::OS.to_owned(),
                 protection_status: ProtectionStatus::Protected,
                 engine_health: EngineHealth::default(),
+                dns_bypass_protection: config.block_dns_bypass,
                 api_connected: false,
                 last_sync_at: None,
             })),
             threats: Arc::new(RwLock::new(threats)),
+            nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             store,
             quarantine_dir,
             nftables_enabled: config.enable_nftables,
@@ -263,30 +272,52 @@ impl ServiceState {
 
     /// Synchronizes `nftables` sets with the current [`ThreatIndex`] and isolation state.
     pub async fn sync_nftables(&self) {
+        let _ = self.sync_nftables_inner().await;
+    }
+
+    async fn sync_nftables_inner(&self) -> Result<(), nftables::NftError> {
         if !self.nftables_enabled {
-            return;
+            return Ok(());
         }
-        let isolated = self.inner.read().await.protection_status == ProtectionStatus::Isolated;
-        let (v4, v6) = {
+        let _sync_guard = self.nftables_sync_lock.lock().await;
+        let (isolated, dns_bypass_enabled) = {
+            let guard = self.inner.read().await;
+            (
+                guard.protection_status == ProtectionStatus::Isolated,
+                guard.dns_bypass_protection,
+            )
+        };
+        let (v4, v6, dns_bypass) = {
             let guard = self.threats.read().await;
+            let bypass = dns_bypass_enabled.then(|| nftables::DnsBypassConfig {
+                exempt_uid: nftables::current_effective_uid(),
+                doh_ipv4: guard.effective_blocked_doh_ipv4(),
+                doh_ipv6: guard.effective_blocked_doh_ipv6(),
+            });
             (
                 guard.effective_blocked_ipv4(),
                 guard.effective_blocked_ipv6(),
+                bypass,
             )
         };
-        match nftables::apply_ruleset(&v4, &v6, isolated).await {
+        match nftables::apply_ruleset(&v4, &v6, isolated, dns_bypass.as_ref()).await {
             Ok(()) => {
-                self.inner.write().await.engine_health.nftables_active = true;
+                let mut guard = self.inner.write().await;
+                guard.engine_health.nftables_active = true;
+                guard.engine_health.dns_bypass_protection_active = dns_bypass_enabled;
                 info!(
                     ipv4_count = v4.len(),
                     ipv6_count = v6.len(),
                     isolated,
+                    dns_bypass = dns_bypass_enabled,
                     "applied nftables ruleset"
                 );
+                Ok(())
             }
             Err(err) => {
                 self.inner.write().await.engine_health.nftables_active = false;
                 warn!(error = %err, "failed to apply nftables ruleset");
+                Err(err)
             }
         }
     }
@@ -340,6 +371,34 @@ impl ServiceState {
         self.status().await
     }
 
+    /// Enables or disables `nftables` DNS bypass protection (rogue DNS, `DoT`, and `DoH` blocking).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError::BadRequest`] if `enabled` is `true` while `nftables` is disabled,
+    /// or [`ServiceError::Internal`] if applying the updated `nftables` ruleset fails.
+    pub async fn set_dns_bypass_protection(
+        &self,
+        enabled: bool,
+    ) -> Result<ServiceStatus, ServiceError> {
+        if enabled && !self.nftables_enabled {
+            return Err(ServiceError::BadRequest(
+                "cannot enable DNS bypass protection when nftables is disabled".to_owned(),
+            ));
+        }
+        let prev = {
+            let mut guard = self.inner.write().await;
+            let prev = guard.dns_bypass_protection;
+            guard.dns_bypass_protection = enabled;
+            prev
+        };
+        if let Err(err) = self.sync_nftables_inner().await {
+            self.inner.write().await.dns_bypass_protection = prev;
+            return Err(ServiceError::Internal(err.to_string()));
+        }
+        Ok(self.status().await)
+    }
+
     /// Reloads custom policy rules from SQLite into [`ThreatIndex`] and re-applies `nftables`.
     async fn reload_rules(&self) -> Result<(), ServiceError> {
         let rules = self
@@ -377,6 +436,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/api/v1/status", get(get_status))
         .route("/api/v1/sync", post(post_sync))
         .route("/api/v1/isolation", post(post_isolation))
+        .route("/api/v1/network/dns-bypass", post(post_dns_bypass))
         .route("/api/v1/events", get(get_events))
         .route("/api/v1/quarantine", get(get_quarantine))
         .route("/api/v1/quarantine/{id}/restore", post(post_restore))
@@ -406,6 +466,15 @@ async fn post_isolation(
     Json(payload): Json<IsolationRequest>,
 ) -> Json<ServiceStatus> {
     Json(state.set_isolation(payload.isolated).await)
+}
+
+async fn post_dns_bypass(
+    State(state): State<ServiceState>,
+    Json(payload): Json<DnsBypassProtectionRequest>,
+) -> Result<Json<ServiceStatus>, ServiceError> {
+    Ok(Json(
+        state.set_dns_bypass_protection(payload.enabled).await?,
+    ))
 }
 
 async fn get_events(
@@ -811,6 +880,7 @@ mod tests {
             data_dir,
             watch_dirs: Vec::new(),
             enable_nftables: false,
+            block_dns_bypass: false,
             enable_dns_filter: false,
             manage_resolved: false,
             dns_listen: DEFAULT_DNS_LISTEN_ADDR.parse().expect("valid dns addr"),
@@ -898,5 +968,41 @@ mod tests {
             .expect("router");
         assert_eq!(restore_res.status(), StatusCode::OK);
         assert!(sample.exists());
+    }
+
+    #[tokio::test]
+    async fn dns_bypass_endpoint_rejects_enable_when_nftables_disabled() {
+        let dir = tempdir().expect("tempdir");
+        let config = test_config(dir.path().to_path_buf());
+        let state = ServiceState::in_memory(&config, dir.path().join("quarantine"))
+            .expect("in-memory state");
+        let app = build_router(state);
+
+        let enable_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/network/dns-bypass")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":true}"#))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(enable_res.status(), StatusCode::BAD_REQUEST);
+
+        let disable_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/network/dns-bypass")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":false}"#))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(disable_res.status(), StatusCode::OK);
     }
 }

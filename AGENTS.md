@@ -4,7 +4,7 @@ Follow these project standards on every task:
 
 ## Quality & Verification Gates
 * Run `just ci` (`fmt-check`, `clippy -D warnings`, `doc -D warnings`, `test`, `deny`, `audit`, `vet`, `zizmor`, `maturity`) before reporting a task complete.
-* Run functional tests for `eep-service` networking (`nftables`, DNS filter, `systemd-resolved`) and download scanning **strictly inside the isolated Fedora 45 QEMU/KVM VM** via `just vm-test` — never mutate the dev workstation's firewall, DNS, or systemd state.
+* Run **all functional and end-to-end tests** strictly inside isolated VMs (e.g., the Fedora 45 QEMU/KVM VM via `just vm-test`), **never** directly on the dev workstation. Never mutate the dev workstation's firewall, DNS, systemd, or user-session state. Only unit tests and static/build checks (`just ci`) run on the host.
 
 ## Rust Standards (`kerryhatcher/rusty-dev`)
 * **Edition & MSRV**: Rust Edition 2024, Cargo Resolver v3, MSRV `1.96`. Bump MSRV in its own dedicated PR (`chore: bump MSRV to X.Y`), updating `Cargo.toml`, `.github/workflows/ci.yml`, `AGENTS.md`, `README.md`, and `Cargo.lock` together.
