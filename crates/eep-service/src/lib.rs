@@ -46,9 +46,10 @@ use crate::auth::{AuthPolicy, PeerCreds, PolkitAction};
 use crate::feed_store::{FeedStore, parse_verifying_key_hex};
 use crate::feeds::{ThreatIndex, extract_url_host, normalize_fqdn, parse_ip_or_cidr};
 use crate::network::{dns, nftables};
-use crate::scanner::engine::scan_file;
+use crate::scanner::engine::scan_file_with_yara;
 use crate::scanner::quarantine::{QuarantineError, delete_entry, quarantine_file, restore_entry};
 use crate::scanner::watcher::{discover_download_dirs, run_download_watcher};
+use crate::scanner::yara::YaraRuleSet;
 use crate::store::Store;
 
 /// Command-line and environment configuration for `eep-service`.
@@ -173,6 +174,7 @@ impl IntoResponse for ServiceError {
 pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     threats: Arc<RwLock<ThreatIndex>>,
+    yara_rules: Arc<YaraRuleSet>,
     nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
     auth: AuthPolicy,
     feed_store: Option<FeedStore>,
@@ -267,6 +269,10 @@ impl ServiceState {
             _ => None,
         };
 
+        let yara_rules = Arc::new(YaraRuleSet::load_from_dir(
+            &config.data_dir.join("rules").join("yara"),
+        ));
+
         let auth = if config.enforce_polkit {
             AuthPolicy::Polkit
         } else {
@@ -285,6 +291,7 @@ impl ServiceState {
                 last_sync_at: None,
             })),
             threats: Arc::new(RwLock::new(threats)),
+            yara_rules,
             nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             auth,
             feed_store,
@@ -661,10 +668,12 @@ async fn post_scan(
     }
 
     let snapshot = state.threats.read().await.clone();
-    let mut report = tokio::task::spawn_blocking(move || scan_file(&path, &snapshot))
-        .await
-        .map_err(|e| ServiceError::Internal(e.to_string()))?
-        .map_err(|e| ServiceError::Internal(format!("scan failed: {e}")))?;
+    let yara = Arc::clone(&state.yara_rules);
+    let mut report =
+        tokio::task::spawn_blocking(move || scan_file_with_yara(&path, &snapshot, &yara))
+            .await
+            .map_err(|e| ServiceError::Internal(e.to_string()))?
+            .map_err(|e| ServiceError::Internal(format!("scan failed: {e}")))?;
 
     if report.verdict == ScanVerdict::Malicious && req.quarantine_if_malicious {
         let q_dir = state.quarantine_dir.clone();
@@ -924,10 +933,12 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
         if !dirs.is_empty() {
             let q_dir = state.quarantine_dir.clone();
             let threats = Arc::clone(&state.threats);
+            let yara = Arc::clone(&state.yara_rules);
             let store = state.store.clone();
             let rx = shutdown_rx.clone();
             bg_tasks.push(tokio::spawn(async move {
-                if let Err(err) = run_download_watcher(dirs, q_dir, threats, store, rx).await {
+                if let Err(err) = run_download_watcher(dirs, q_dir, threats, yara, store, rx).await
+                {
                     warn!(error = %err, "download watcher stopped with error");
                 }
             }));

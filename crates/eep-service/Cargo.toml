@@ -16,6 +16,7 @@ clap.workspace = true
 ed25519-dalek.workspace = true
 eep-client.workspace = true
 eep-core.workspace = true
+flate2.workspace = true
 hex.workspace = true
 ipnet.workspace = true
 jiff.workspace = true

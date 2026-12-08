@@ -8,6 +8,10 @@ use eep_core::{ScanReport, ScanVerdict};
 use sha2::{Digest, Sha256};
 
 use crate::feeds::ThreatIndex;
+use crate::scanner::archive::{
+    ArchiveError, ArchiveLimits, inspect_archive_bytes, is_supported_archive,
+};
+use crate::scanner::yara::YaraRuleSet;
 
 /// Standard EICAR antivirus test string (harmless industry-standard test signature).
 pub const EICAR_SIGNATURE: &[u8] =
@@ -15,6 +19,9 @@ pub const EICAR_SIGNATURE: &[u8] =
 
 /// Maximum prefix bytes inspected in-memory for signature & magic-byte heuristics (2 MiB).
 const MAX_PATTERN_INSPECT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum archive file size unpacked on disk (16 MiB).
+const MAX_ARCHIVE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Extensions that should never contain a raw ELF executable header.
 const NON_EXEC_EXTENSIONS: &[&str] = &["pdf", "jpg", "jpeg", "png", "gif", "txt", "docx", "xlsx"];
@@ -25,6 +32,20 @@ const NON_EXEC_EXTENSIONS: &[&str] = &["pdf", "jpg", "jpeg", "png", "gif", "txt"
 ///
 /// Returns an I/O error if the file cannot be opened or read.
 pub fn scan_file(path: &Path, threats: &ThreatIndex) -> std::io::Result<ScanReport> {
+    scan_file_with_yara(path, threats, &YaraRuleSet::default())
+}
+
+/// Scans a single file on disk against `threats`, `yara` rules, built-in signatures,
+/// and bounded nested archives (ZIP, GZIP, TAR).
+///
+/// # Errors
+///
+/// Returns an I/O error if the file cannot be opened or read.
+pub fn scan_file_with_yara(
+    path: &Path,
+    threats: &ThreatIndex,
+    yara: &YaraRuleSet,
+) -> std::io::Result<ScanReport> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
     let file_size = metadata.len();
@@ -92,6 +113,19 @@ pub fn scan_file(path: &Path, threats: &ThreatIndex) -> std::io::Result<ScanRepo
         });
     }
 
+    if u64::try_from(prefix.len()).is_ok_and(|len| len == file_size)
+        && let Some(rule_name) = yara.match_first(&prefix)
+    {
+        return Ok(malicious_report(path_str, sha256, file_size, rule_name));
+    }
+
+    if is_supported_archive(&prefix)
+        && file_size <= MAX_ARCHIVE_FILE_BYTES
+        && let Some(rule_name) = scan_archive_file(path, threats, yara)?
+    {
+        return Ok(malicious_report(path_str, sha256, file_size, rule_name));
+    }
+
     Ok(ScanReport {
         path: path_str,
         sha256,
@@ -100,6 +134,57 @@ pub fn scan_file(path: &Path, threats: &ThreatIndex) -> std::io::Result<ScanRepo
         rule_name: None,
         quarantined_id: None,
     })
+}
+
+fn malicious_report(path: String, sha256: String, file_size: u64, rule_name: String) -> ScanReport {
+    ScanReport {
+        path,
+        sha256,
+        file_size,
+        verdict: ScanVerdict::Malicious,
+        rule_name: Some(rule_name),
+        quarantined_id: None,
+    }
+}
+
+fn scan_archive_file(
+    path: &Path,
+    threats: &ThreatIndex,
+    yara: &YaraRuleSet,
+) -> std::io::Result<Option<String>> {
+    let mut archive_bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_ARCHIVE_FILE_BYTES + 1)
+        .read_to_end(&mut archive_bytes)?;
+    if u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX) > MAX_ARCHIVE_FILE_BYTES {
+        return Ok(None);
+    }
+    match inspect_archive_bytes(
+        &archive_bytes,
+        &ArchiveLimits::default(),
+        &mut |_name, entry| {
+            let entry_sha = hex::encode(Sha256::digest(entry));
+            if threats.is_hash_allowlisted(&entry_sha) {
+                return None;
+            }
+            if let Some(rule) = threats.match_blocked_hash(&entry_sha) {
+                return Some(rule);
+            }
+            if contains_subslice(entry, EICAR_SIGNATURE) {
+                return Some("EICAR-Test-Signature".to_owned());
+            }
+            yara.match_first(entry)
+        },
+    ) {
+        Ok(hit) => Ok(hit),
+        Err(
+            ArchiveError::CompressionRatioExceeded
+            | ArchiveError::SizeLimitExceeded
+            | ArchiveError::DepthExceeded
+            | ArchiveError::EntryLimitExceeded,
+        ) => Ok(Some("Heuristic.Archive.DecompressionBomb".to_owned())),
+        Err(ArchiveError::Malformed(_)) => Ok(None),
+    }
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -169,5 +254,35 @@ mod tests {
 
         let re_scan = scan_file(&fake_pdf, &threats).expect("re-scan allowlisted");
         assert_eq!(re_scan.verdict, ScanVerdict::Clean);
+    }
+
+    #[test]
+    fn scans_yara_rules_and_nested_gzip_archive() {
+        use std::io::Write;
+
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let dir = tempdir().expect("tempdir");
+        let yara = YaraRuleSet::from_source(
+            r#"rule CustomDropper { strings: $m = "stage2-beacon" condition: $m }"#,
+        )
+        .expect("valid yara");
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"header stage2-beacon footer")
+            .expect("gz write");
+        let gz_bytes = gz.finish().expect("gz finish");
+
+        let archive_path = dir.path().join("payload.gz");
+        std::fs::write(&archive_path, &gz_bytes).expect("write archive");
+
+        let threats = ThreatIndex::with_baseline();
+        let report = scan_file_with_yara(&archive_path, &threats, &yara).expect("scan archive");
+        assert_eq!(report.verdict, ScanVerdict::Malicious);
+        assert_eq!(
+            report.rule_name.as_deref(),
+            Some("Archive(gzip-stream):YARA.CustomDropper")
+        );
     }
 }
