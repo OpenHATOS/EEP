@@ -51,7 +51,7 @@ tempfile = "3.15"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["compression-gzip", "cors", "limit", "timeout", "trace"] }
+tower-http = { version = "0.7", features = ["compression-gzip", "cors", "limit", "timeout", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = { version = "2.5", features = ["serde"] }
