@@ -7,7 +7,7 @@ Follow these project standards on every task:
 * Run **all functional and end-to-end tests** strictly inside isolated VMs (e.g., the Fedora 45 QEMU/KVM VM via `just vm-test`), **never** directly on the dev workstation. Never mutate the dev workstation's firewall, DNS, systemd, or user-session state. Only unit tests and static/build checks (`just ci`) run on the host.
 
 ## Rust Standards (`kerryhatcher/rusty-dev`)
-* **Edition & MSRV**: Rust Edition 2024, Cargo Resolver v3, MSRV `1.96`. Bump MSRV in its own dedicated PR (`chore: bump MSRV to X.Y`), updating `Cargo.toml`, `.github/workflows/ci.yml`, `AGENTS.md`, `README.md`, and `Cargo.lock` together.
+* **Edition**: Rust Edition 2024, Cargo Resolver v3.
 * **Safety**: `unsafe_code = "forbid"` workspace-wide. Never call `unwrap()`, `expect()`, or unchecked indexing on external/untrusted input (network packets, HTTP payloads, file contents, CLI arguments).
 * **Lint Exceptions**: Never use bare `#[allow(...)]`. Always use `#[expect(clippy::..., reason = "...")]`.
 * **Testing**: Follow regression-test-first for bug fixes (write failing test, verify failure, implement fix, verify pass in the same PR).
