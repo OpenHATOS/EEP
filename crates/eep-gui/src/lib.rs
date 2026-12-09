@@ -519,7 +519,8 @@ pub async fn run_notifier(socket_path: String) -> Result<(), String> {
             if let Ok(page) = client.list_events_feed(None, 1).await {
                 if let Ok(recent) = client.list_events(100).await {
                     for ev in tracker.collect_new(&recent) {
-                        if std::time::SystemTime::from(ev.occurred_at) >= startup_time
+                        if std::time::SystemTime::try_from(ev.occurred_at)
+                            .is_ok_and(|t| t >= startup_time)
                             && limiter.should_notify(&ev, Instant::now())
                         {
                             let notif = map_event_to_notification(&ev);
