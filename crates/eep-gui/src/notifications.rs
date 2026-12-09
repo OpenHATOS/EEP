@@ -270,9 +270,9 @@ pub async fn send_dbus_notification(notif: &DesktopNotification) -> Result<u32, 
         .await
         .map_err(|e| format!("D-Bus session error: {e}"))?;
 
-    let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-    hints.insert("urgency", zbus::zvariant::Value::U8(notif.urgency as u8));
-    hints.insert("category", zbus::zvariant::Value::from("device.error"));
+    let mut hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+    hints.insert("urgency", zbus::Variant::U8(notif.urgency as u8));
+    hints.insert("category", zbus::Variant::from("device.error"));
 
     let actions: Vec<&str> = Vec::new();
     let reply = conn
