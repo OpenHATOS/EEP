@@ -37,7 +37,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 ed25519-dalek = "3.0"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "wayland", "x11"] }
 ipnet = { version = "2.11", features = ["serde"] }
 jiff = { version = "1.0", features = ["serde"] }
 nix = { version = "0.32", default-features = false, features = ["fanotify", "poll"] }
