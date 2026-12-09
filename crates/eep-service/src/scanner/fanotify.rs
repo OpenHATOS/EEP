@@ -255,13 +255,13 @@ mod linux_impl {
             let _ = self.fanotify.mark(
                 MarkFlags::FAN_MARK_FLUSH | MarkFlags::FAN_MARK_FILESYSTEM,
                 MaskFlags::empty(),
-                None::<i32>,
+                nix::fcntl::AT_FDCWD,
                 None::<&Path>,
             );
             let _ = self.fanotify.mark(
                 MarkFlags::FAN_MARK_FLUSH | MarkFlags::FAN_MARK_MOUNT,
                 MaskFlags::empty(),
-                None::<i32>,
+                nix::fcntl::AT_FDCWD,
                 None::<&Path>,
             );
             self.active_flag.store(false, Ordering::Relaxed);
@@ -413,7 +413,7 @@ mod linux_impl {
                 let fs_res = fanotify.mark(
                     MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_FILESYSTEM,
                     MaskFlags::FAN_OPEN_EXEC_PERM,
-                    None::<i32>,
+                    nix::fcntl::AT_FDCWD,
                     Some(&canon),
                 );
                 if let Err(err) = fs_res {
@@ -425,7 +425,7 @@ mod linux_impl {
                             .mark(
                                 MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_MOUNT,
                                 MaskFlags::FAN_OPEN_EXEC_PERM,
-                                None::<i32>,
+                                nix::fcntl::AT_FDCWD,
                                 Some(&canon),
                             )
                             .map_err(|mount_err| FanotifyError::MarkFailed {
