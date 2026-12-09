@@ -1509,15 +1509,19 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.zbus]]
-version = "5.19.0"
+version = "6.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zbus_macros]]
-version = "5.19.0"
+version = "6.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zbus_names]]
 version = "4.3.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.zbus_utils]]
+version = "6.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zcheapstr]]
@@ -1566,6 +1570,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.zmij]]
 version = "1.0.23"
+criteria = "safe-to-deploy"
+
+[[exemptions.zruntime]]
+version = "0.2.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.zvariant]]
