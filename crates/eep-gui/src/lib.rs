@@ -569,11 +569,17 @@ pub fn run() -> iced::Result {
     let socket_path =
         std::env::var("EEP_SOCKET_PATH").unwrap_or_else(|_| DEFAULT_LOCAL_SOCKET_PATH.to_owned());
 
-    iced::application("OpenHATOS EEP", AppModel::update, AppModel::view).run_with(move || {
-        let mut model = AppModel::new(socket_path);
-        let initial_task = model.update(Message::Refresh);
-        (model, initial_task)
-    })
+    iced::application(
+        move || {
+            let mut model = AppModel::new(socket_path.clone());
+            let initial_task = model.update(Message::Refresh);
+            (model, initial_task)
+        },
+        AppModel::update,
+        AppModel::view,
+    )
+    .title("OpenHATOS EEP")
+    .run()
 }
 
 #[cfg(test)]
