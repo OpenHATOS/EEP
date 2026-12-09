@@ -42,7 +42,7 @@ ipnet = { version = "2.11", features = ["serde"] }
 jiff = { version = "1.0", features = ["serde"] }
 nix = { version = "0.29", default-features = false, features = ["fanotify", "poll"] }
 notify = { version = "9.0", default-features = false, features = ["macos_kqueue"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
