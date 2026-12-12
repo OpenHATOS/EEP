@@ -1,5 +1,10 @@
 # EEP — Enterprise Endpoint Protection
 
+> [!IMPORTANT]
+> OpenHATOS EEP is now part of [Zorva](https://github.com/OpenHATOS/zorva).
+> For current installation and usage instructions, see the
+> [Zorva documentation](https://openhatos.github.io/zorva/).
+
 Multi-crate Rust workspace, static Nuxt web console, and Kubernetes Helm deployment for **OpenHATOS Enterprise Endpoint Protection (EEP)**.
 
 ## Architecture
